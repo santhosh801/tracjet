@@ -2,30 +2,47 @@ import customtkinter as ctk
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import json
+import logging
 import threading
+import time
 import os
+from datetime import datetime, timedelta
 import pandas as pd
 
 import candidate_store as cs
 import knowledge as kb
+import followups
+import lead_parser
 import pipeline
-from database import (init_db, get_all_recruiters, get_recruiter, get_report, delete_all_recruiters,
+from followup_defaults import DEFAULT_FOLLOWUPS
+from database import (init_db, get_db, get_all_recruiters, get_recruiter, get_report, delete_all_recruiters,
                       insert_recruiters_bulk, update_record, get_send_history, get_today_sent_by_candidate)
 from email_composer import ctc_line, signature_block
 from filters import ELIGIBLE, FilterConfig
-from jd_analyzer import analyze_jd, format_jd_analysis, parse_experience
+from jd_analyzer import SEPARATOR_RE, analyze_jd, format_jd_analysis, parse_experience
 from resume_parser import format_profile
 from send_pipeline import send_eligible
 from settings import load_settings, save_settings
 
 GREEN, RED, ORANGE, BLUE, GRAY = "#10b981", "#ef4444", "#f59e0b", "#2563eb", "#6b7280"
 INDIGO = "#4f46e5"
+STAT_ITEMS = [("Total", "#1f2937"), ("Pending", ORANGE), ("Generated", "#a78bfa"), ("Sent", GREEN),
+              ("Failed", RED), ("Sending", "#60a5fa")]
 
+
+COMPANY_TEMPLATE_HELP = (
+    "Business proposals: up to 3 sector templates (one is enough), e.g. Restaurants · Manufacturing & Textile · "
+    "Non-IT Companies.  The email is your template exactly as written.\n"
+    "Placeholders: [Company] (the company you write to), [Recruiter Name] (contact person, else “Sir/Madam”).\n"
+    "📌 When pasting, write the sector next to each email — e.g.  restaurant  info@abc.com  — the template whose "
+    "name or “Sector words” is written closest to the email is used.  No keyword matching on the page.\n"
+    "📎 Each sector can have its own proposal (PDF, under 2 MB); otherwise the 🏢 Company Setup brochure is "
+    "attached.  {{Company}} and {{Name}} also work; no contact name → “Dear Sir/Madam”.")
 
 class AppUI(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title(f"{kb.APP_NAME} — {kb.APP_TAGLINE}")
+        self.title(kb.APP_NAME)
         self.geometry("1420x900")
         self.minsize(1180, 760)
         init_db()
@@ -41,8 +58,12 @@ class AppUI(ctk.CTk):
         # current, running, stop}.  Switching the selected candidate never touches a running job.
         self.jobs = {}
         self._ticking = False
+        self._loading = False
         self._build()
         self.load_data()
+        # follow-ups: due reminders every minute, the "no reply" alert at startup and hourly
+        self._fu_started, self._fu_notified, self._fu_last_alert, self._fu_busy = datetime.now(), set(), 0.0, False
+        self.after(4000, self._fu_tick)
 
     # ── helpers ──────────────────────────────────────────────────────────
     def _top(self, title, geometry):
@@ -73,7 +94,9 @@ class AppUI(ctk.CTk):
         self.after(0, lambda: self.status_lbl.configure(text=text, text_color=color))
 
     def _section(self, parent, text):
-        ctk.CTkLabel(parent, text=f"── {text} ──", text_color="#9ca3af", font=ctk.CTkFont(size=10)).pack(pady=(8, 2))
+        lbl = ctk.CTkLabel(parent, text=f"── {text} ──", text_color="#9ca3af", font=ctk.CTkFont(size=10))
+        lbl.pack(pady=(8, 2))
+        return lbl
 
     def _btn(self, parent, text, cmd, primary=None, height=28, **kw):
         if primary:
@@ -95,11 +118,10 @@ class AppUI(ctk.CTk):
         sb.grid(row=0, column=0, sticky="nsew")
 
         ctk.CTkLabel(sb, text=f"✈ {kb.APP_NAME}", font=ctk.CTkFont(size=18, weight="bold"),
-                     text_color=INDIGO).pack(pady=(14, 0), padx=14)
-        ctk.CTkLabel(sb, text=kb.APP_TAGLINE, font=ctk.CTkFont(size=10), text_color="#4b5563").pack(pady=(0, 6))
+                     text_color=INDIGO).pack(pady=(14, 6), padx=14)
 
         # Candidate
-        self._section(sb, "Candidate")
+        self._section(sb, "Candidate / Company")
         self.cand_var = tk.StringVar(value="")
         self.cand_menu = ctk.CTkOptionMenu(sb, values=["—"], variable=self.cand_var, command=self._on_candidate_pick,
                                            fg_color="#ffffff", text_color="#1f2937", button_color="#c7d2fe",
@@ -110,7 +132,7 @@ class AppUI(ctk.CTk):
                                              hover_color="#fecaca", text_color="#991b1b",
                                              font=ctk.CTkFont(size=11, weight="bold"))
         self.cand_status_btn.pack(fill="x", padx=14, pady=3)
-        self._btn(sb, "👤 Candidate Setup", self.open_candidate_setup, (INDIGO, "#6366f1"), 32)
+        self.setup_btn = self._btn(sb, "👤 Candidate Setup", self.open_candidate_setup, (INDIGO, "#6366f1"), 32)
         self._btn(sb, "🧩 Template Library", self.open_template_library, ("#7c3aed", "#8b5cf6"), 30)
 
         # Gmail
@@ -121,11 +143,11 @@ class AppUI(ctk.CTk):
         self._btn(sb, "Connect & Test Gmail", self.connect_gmail, ("#059669", GREEN), 30)
 
         # Resume
-        self._section(sb, "Resume")
+        self.resume_section_lbl = self._section(sb, "Resume")
         self.resume_lbl = ctk.CTkLabel(sb, text="No resume", text_color="#4b5563", font=ctk.CTkFont(size=10),
                                        wraplength=200)
         self.resume_lbl.pack(pady=2)
-        self._btn(sb, "Upload Resume", self.upload_resume)
+        self.upload_resume_btn = self._btn(sb, "Upload Resume", self.upload_resume)
 
         # Actions
         self._section(sb, "Actions")
@@ -171,9 +193,12 @@ class AppUI(ctk.CTk):
         self.identity_lbl.pack(side="left", padx=12, pady=8, fill="x", expand=True)
 
         # Stats
-        self.stats_frame = ctk.CTkFrame(main, fg_color="#f9fafb", corner_radius=10, border_color="#e5e7eb",
+        stats_holder = ctk.CTkFrame(main, fg_color="transparent")
+        stats_holder.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        self.stats_frame = ctk.CTkFrame(stats_holder, fg_color="#f9fafb", corner_radius=10, border_color="#e5e7eb",
                                         border_width=1)
-        self.stats_frame.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        self.stats_frame.pack(fill="x")
+        self._build_fu_bar(stats_holder)  # Sent & Follow-ups — shown for companies
 
         # Table
         style = ttk.Style()
@@ -200,6 +225,7 @@ class AppUI(ctk.CTk):
         self.tree.tag_configure("failed", foreground="#b91c1c")
         self.tree.grid(row=2, column=0, sticky="nsew")
         self.tree.bind("<Double-1>", self._on_double_click)
+        self.tree.bind("<Button-3>", self._on_tree_right_click)
 
         self.sb2 = ctk.CTkScrollbar(main, command=self.tree.yview)
         self.sb2.grid(row=2, column=1, sticky="ns")
@@ -337,39 +363,58 @@ class AppUI(ctk.CTk):
             return FilterConfig(cities=cities, exp_min=lo, exp_max=hi, exp_mode="Custom")
         return FilterConfig.from_settings({"cities": cities, "exp_mode": mode})
 
-    def apply_filters(self, quiet=False):
+    def apply_filters(self, quiet=False, then=None):
         cfg = self._read_filters()
         if cfg is None:
             return None
         self.settings["send_filters"] = cfg.to_settings()
         save_settings(self.settings)
-        self.load_data()
+        self.load_data(then=then)
         if not quiet:
             self._set_status(f"Filters applied — {cfg.describe()}", BLUE)
         return cfg
 
     # ── data refresh ─────────────────────────────────────────────────────
-    def _build_stats(self):
+    def _build_stats(self, r=None):
+        """Top bar.  Widgets are created once; later calls only update their text (rebuilding them
+        on every refresh froze the window while sending)."""
+        if r is None:
+            r = get_report(self.cid) if self.cid is not None else get_report(-1)
+        if not getattr(self, "_stat_vals", None):
+            self._build_stats_widgets()
+        for label, _color in STAT_ITEMS:
+            self._set_text(self._stat_vals[label], str(r[label.lower()]))
+        if r["failed"] > 0:
+            if not self._retry_btn.winfo_ismapped():
+                self._retry_btn.pack(pady=(2, 0))
+        elif self._retry_btn.winfo_ismapped():
+            self._retry_btn.pack_forget()
+        self._set_text(self._today_lbl, f"Today: {r.get('today_sent', 0)}")
+        self._set_text(self._week_lbl, f"This Week: {r.get('weekly_sent', 0)}")
+        self._render_progress()
+
+    @staticmethod
+    def _set_text(widget, text, **kw):
+        if widget.cget("text") != text:  # configure() on CTk widgets is slow — skip no-op updates
+            widget.configure(text=text, **kw)
+
+    def _build_stats_widgets(self):
         for w in self.stats_frame.winfo_children():
             w.destroy()
-        r = get_report(self.cid) if self.cid is not None else get_report(-1)
-        items = [("Total", r["total"], "#1f2937"), ("Pending", r["pending"], ORANGE),
-                 ("Generated", r["generated"], "#a78bfa"), ("Sent", r["sent"], GREEN),
-                 ("Failed", r["failed"], RED), ("Sending", r["sending"], "#60a5fa")]
-
-        # Left container for stats
         left_f = ctk.CTkFrame(self.stats_frame, fg_color="transparent")
         left_f.pack(side="left", fill="y", padx=10)
-
-        for label, val, color in items:
+        self._stat_vals = {}
+        for label, color in STAT_ITEMS:
             f = ctk.CTkFrame(left_f, fg_color="transparent")
             f.pack(side="left", padx=14, pady=6)
-            ctk.CTkLabel(f, text=str(val), font=ctk.CTkFont(size=20, weight="bold"), text_color=color).pack()
+            self._stat_vals[label] = ctk.CTkLabel(f, text="0", font=ctk.CTkFont(size=20, weight="bold"),
+                                                  text_color=color)
+            self._stat_vals[label].pack()
             ctk.CTkLabel(f, text=label, font=ctk.CTkFont(size=10), text_color="#4b5563").pack()
-            if label == "Failed" and val > 0:
-                ctk.CTkButton(f, text="🔄 Retry", font=ctk.CTkFont(size=9, weight="bold"),
-                              width=45, height=16, fg_color=RED, hover_color="#dc2626", text_color="#ffffff",
-                              command=self.retry_failed).pack(pady=(2, 0))
+            if label == "Failed":
+                self._retry_btn = ctk.CTkButton(f, text="🔄 Retry", font=ctk.CTkFont(size=9, weight="bold"),
+                                                width=45, height=16, fg_color=RED, hover_color="#dc2626",
+                                                text_color="#ffffff", command=self.retry_failed)
 
         # Right container for operations (History, Refresh & Reset)
         right_f = ctk.CTkFrame(self.stats_frame, fg_color="transparent")
@@ -378,18 +423,23 @@ class AppUI(ctk.CTk):
         # live sending progress (filled by _render_progress)
         self.progress_box = ctk.CTkFrame(right_f, fg_color="transparent")
         self.progress_box.pack(side="left", padx=(0, 16))
-        self._render_progress()
+        self._progress_widgets = None
 
         hist_f = ctk.CTkFrame(right_f, fg_color="transparent")
         hist_f.pack(side="left", padx=(0, 16))
-        ctk.CTkLabel(hist_f, text=f"Today: {r.get('today_sent', 0)}", font=ctk.CTkFont(size=11, weight="bold"),
-                     text_color="#047857").pack(anchor="e")
-        ctk.CTkLabel(hist_f, text=f"This Week: {r.get('weekly_sent', 0)}", font=ctk.CTkFont(size=11, weight="bold"),
-                     text_color="#4338ca").pack(anchor="e")
+        self._today_lbl = ctk.CTkLabel(hist_f, text="", font=ctk.CTkFont(size=11, weight="bold"),
+                                       text_color="#047857")
+        self._today_lbl.pack(anchor="e")
+        self._week_lbl = ctk.CTkLabel(hist_f, text="", font=ctk.CTkFont(size=11, weight="bold"),
+                                      text_color="#4338ca")
+        self._week_lbl.pack(anchor="e")
         ctk.CTkButton(hist_f, text="📊 View History", font=ctk.CTkFont(size=9, weight="bold", underline=True),
                       width=90, height=20, fg_color="transparent", text_color=BLUE, hover_color="#f3f4f6",
                       command=self.show_sent_history).pack(anchor="e", pady=(2, 0))
 
+        ctk.CTkButton(right_f, text="📤 Share Jobs", font=ctk.CTkFont(size=11, weight="bold"),
+                      width=100, height=30, fg_color=INDIGO, hover_color="#4338ca",
+                      command=self.open_share_jobs).pack(side="left", padx=6)
         ctk.CTkButton(right_f, text="🔄 Refresh", font=ctk.CTkFont(size=11, weight="bold"),
                       width=90, height=30, fg_color="#e5e7eb", hover_color="#d1d5db", text_color="#1f2937",
                       command=self.load_data).pack(side="left", padx=6)
@@ -399,8 +449,9 @@ class AppUI(ctk.CTk):
 
     def _refresh_sidebar(self, ctx):
         cands = cs.list_candidates()
-        labels = [f"#{c['id']}  {c['name'] or 'Unnamed'}" for c in cands] or ["— No candidate —"]
-        self.cand_menu.configure(values=labels + ["➕ New Candidate…"])
+        labels = [f"#{c['id']}  {'🏢 ' if c.get('kind') == 'company' else ''}{c['name'] or 'Unnamed'}"
+                  for c in cands] or ["— No candidate —"]
+        self.cand_menu.configure(values=labels + ["➕ New Candidate…", "➕ New Company…"])
         cur = next((l for l, c in zip(labels, cands) if c["id"] == self.cid), labels[0])
         self.cand_var.set(cur)
 
@@ -412,6 +463,12 @@ class AppUI(ctk.CTk):
                                              "(resume, Gmail App Password, CTC and 5 example templates).")
             return
         c, rd = ctx.candidate, ctx.readiness
+        if ctx.is_company:
+            self._refresh_sidebar_company(c, rd)
+            return
+        self.resume_section_lbl.configure(text="── Resume ──")
+        self.upload_resume_btn.configure(text="Upload Resume")
+        self.setup_btn.configure(text="👤 Candidate Setup")
         if rd["ready"]:
             self.cand_status_btn.configure(text="🟢 CANDIDATE READY TO SEND", fg_color="#d1fae5",
                                            hover_color="#a7f3d0", text_color="#065f46")
@@ -440,37 +497,110 @@ class AppUI(ctk.CTk):
             f"Resume: 📎 {c.get('resume_original_name') or '—'}      Templates: {rd['templates_configured']}/5"
             f"      {ctc_line(c)}"))
 
-    def load_data(self):
+    def _refresh_sidebar_company(self, c, rd):
+        self.setup_btn.configure(text="🏢 Company Setup")
+        self.resume_section_lbl.configure(text="── Brochure ──")
+        self.upload_resume_btn.configure(text="Upload Brochure")
+        if rd["ready"]:
+            self.cand_status_btn.configure(text="🟢 COMPANY READY TO SEND", fg_color="#d1fae5",
+                                           hover_color="#a7f3d0", text_color="#065f46")
+        else:
+            self.cand_status_btn.configure(text=f"🔴 NOT READY ({len(rd['missing'])} missing)", fg_color="#fee2e2",
+                                           hover_color="#fecaca", text_color="#991b1b")
+        gm = c.get("gmail_address") or ""
+        if rd["gmail_connected"]:
+            self.gmail_lbl.configure(text=f"🟢 Gmail Connected\n{gm}", text_color="#047857")
+        else:
+            self.gmail_lbl.configure(text=f"● Not Connected{(chr(10) + gm) if gm else ''}", text_color=RED)
+        brochure = c.get("resume_path") or ""
+        if brochure and os.path.exists(brochure):
+            self.resume_lbl.configure(text=f"🟢 Brochure Ready\n📎 {c.get('resume_original_name')}",
+                                      text_color="#047857")
+        else:
+            self.resume_lbl.configure(text="No brochure", text_color="#4b5563")
+        self.identity_lbl.configure(text=(
+            f"Sending as: 🏢 {c.get('name') or '—'}  <{gm or 'Gmail not set'}>  "
+            f"{'🟢 Gmail Connected' if rd['gmail_connected'] else '🔴 Gmail not connected'}"
+            f"      Status: {'🟢 COMPANY READY TO SEND' if rd['ready'] else '🔴 COMPANY NOT READY'}\n"
+            f"Brochure: 📎 {c.get('resume_original_name') or '—'}      "
+            f"Sector templates: {rd['templates_configured']}/{cs.COMPANY_TEMPLATE_SLOTS}      "
+            f"Business proposals — the sector written next to each email picks the template"))
+
+    def _is_company(self) -> bool:
+        return cs.is_company(cs.get_candidate(self.cid))
+
+    def load_data(self, then=None):
+        """Re-check statuses in a background thread (keeps the window responsive with thousands of rows),
+        then redraw the table.  then() runs once the fresh counts are shown."""
         self.settings = load_settings()
-        ctx = self._ctx()
-        cfg = self._filter_cfg()
-        self.counts = pipeline.refresh_statuses(ctx, cfg) if ctx else {}
-        for row in self.tree.get_children():
-            self.tree.delete(row)
-        if ctx:
-            for r in get_all_recruiters(self.cid):
-                send = pipeline.send_status_label(r)
-                if r["status"] == "Sent":
-                    tag = "sent"
-                elif r["status"] == "Failed":
-                    tag = "failed"
-                elif r.get("filter_status") != ELIGIBLE:
-                    tag = "filtered"
-                elif (r.get("quality_status") or "").startswith("Ready"):
-                    tag = "ready"
-                else:
-                    tag = "review"
-                q = r.get("quality_status") or ""
-                q = ("🟢 " + q) if q.startswith("Ready") else (("🟠 " + q) if q else "")
-                exp = r.get("experience") or "—"
-                self.tree.insert("", "end", iid=str(r["id"]), tags=(tag,), values=(
-                    r["id"], r["recruiter_name"] or "Hiring Team", r["company"] or "—", r["job_title"] or "—",
-                    r["location"] or "—", exp, r["email"] or "(no email)", r.get("template_name") or "—",
-                    f"{r['template_match_score']}%" if r.get("template_match_score") is not None else "—",
-                    r.get("filter_status") or "—", q, send))
-        self._build_stats()
+        cid, cfg = self.cid, self._filter_cfg()
+        self._load_gen = getattr(self, "_load_gen", 0) + 1
+        gen = self._load_gen
+        if then:
+            self._load_then = getattr(self, "_load_then", []) + [then]
+        self.after(800, lambda: gen == self._load_gen and self._loading and
+                   self._set_status("⏳ Checking emails…", BLUE))
+        self._loading = True
+
+        def work():
+            try:
+                ctx = pipeline.load_context(cid) if cid is not None else None
+                rows = []
+                counts = pipeline.refresh_statuses(ctx, cfg, rows_out=rows) if ctx else {}
+                table = [self._table_row(r) for r in rows]
+                report = get_report(cid) if cid is not None else get_report(-1)
+                today = get_today_sent_by_candidate()
+            except Exception as e:  # never leave the table stuck
+                logging.exception("load_data failed")
+                ctx, counts, table, report, today = None, {"error": str(e)}, [], None, []
+            self.after(0, lambda: self._apply_data(gen, cid, ctx, counts, table, report, today))
+        threading.Thread(target=work, daemon=True).start()
+
+    @staticmethod
+    def _table_row(r) -> tuple:
+        """(iid, tag, values) for one record — built in the background thread."""
+        send = pipeline.send_status_label(r)
+        if r["status"] == "Sent":
+            tag = "sent"
+        elif r["status"] == "Failed":
+            tag = "failed"
+        elif r.get("filter_status") != ELIGIBLE:
+            tag = "filtered"
+        elif (r.get("quality_status") or "").startswith("Ready"):
+            tag = "ready"
+        else:
+            tag = "review"
+        q = r.get("quality_status") or ""
+        q = ("🟢 " + q) if q.startswith("Ready") else (("🟠 " + q) if q else "")
+        return str(r["id"]), tag, (
+            r["id"], r["recruiter_name"] or "Hiring Team", r["company"] or "—", r["job_title"] or "—",
+            r["location"] or "—", r.get("experience") or "—", r["email"] or "(no email)",
+            r.get("template_name") or "—",
+            f"{r['template_match_score']}%" if r.get("template_match_score") is not None else "—",
+            r.get("filter_status") or "—", q, send)
+
+    def _apply_data(self, gen, cid, ctx, counts, table, report=None, today=()):
+        if gen != self._load_gen or cid != self.cid:
+            return  # a newer refresh is on its way
+        self._loading = False
+        if self.status_lbl.cget("text").startswith("⏳ Checking"):
+            self._set_status("Ready")
+        self.counts = counts
+        shown = getattr(self, "_table_cache", {})
+        if [iid for iid, _t, _v in table] == list(self.tree.get_children()):
+            # same rows in the same order: only touch rows whose values changed (a full redraw of
+            # thousands of rows froze the window after every sent email)
+            for iid, tag, values in table:
+                if shown.get(iid) != (tag, values):
+                    self.tree.item(iid, values=values, tags=(tag,))
+        else:
+            self.tree.delete(*self.tree.get_children())
+            for iid, tag, values in table:
+                self.tree.insert("", "end", iid=iid, tags=(tag,), values=values)
+        self._table_cache = {iid: (tag, values) for iid, tag, values in table}
+        self._build_stats(report)
         self._refresh_sidebar(ctx)
-        today = get_today_sent_by_candidate()
+        self._refresh_fu_bar(ctx)
         self.today_lbl.configure(text=("Today sent:\n" + "\n".join(f"• {t['name']}: {t['sent']}" for t in today))
                                  if today else "No emails sent today")
         k = self.counts
@@ -482,11 +612,47 @@ class AppUI(ctk.CTk):
                 f"Needs Review: {k.get('needs_review', 0)}   Sent: {k.get('sent', 0)}"))
             self.send_btn.configure(text=f"🚀 SEND ELIGIBLE EMAILS ({k.get('ready', 0)})")
         self.side_send_btn.configure(text=f"🚀 SEND ELIGIBLE ({k.get('ready', 0)})")
+        if k.get("error"):
+            self._set_status(f"Refresh failed: {k['error'][:120]}", RED)
+        pending, self._load_then = getattr(self, "_load_then", []), []
+        for fn in pending:
+            fn()
 
     # ── CANDIDATE SELECTION ──────────────────────────────────────────────
+    def _keep_sending_ok(self, action) -> bool:
+        """Before leaving the screen of a sending job: ask once per job whether it keeps running in the
+        background.  Returns False if the user cancels the action."""
+        running = [(cid, j) for cid, j in self.jobs.items() if j["running"] and not j.get("background_ok")]
+        if not running:
+            return True
+        names = "\n".join(f"• {j['name']} — {j['done']} of {j['total']} done" for _cid, j in running)
+        ans = messagebox.askyesnocancel(
+            "Emails are still sending",
+            f"These emails are still being sent:\n{names}\n\n"
+            f"YES — keep sending in the background while you {action}\n"
+            "NO — stop sending (after the current email), then continue\n"
+            "CANCEL — stay here")
+        if ans is None:
+            return False
+        for _cid, j in running:
+            if ans:
+                j["background_ok"] = True
+            else:
+                j["stop"].set()
+        if ans:
+            self._set_status("📤 Sending continues in the background — progress is shown at the top.", BLUE)
+        return True
+
     def _on_candidate_pick(self, label):
+        if not self._keep_sending_ok("set up another candidate" if label.startswith("➕")
+                                     else "work on another candidate"):
+            self._refresh_sidebar(self._ctx())  # put the dropdown back on the current candidate
+            return
         if label.startswith("➕"):
-            self.open_candidate_setup(new=True)
+            if "Company" in label:
+                self.open_company_setup(new=True, asked=True)
+            else:
+                self.open_candidate_setup(new=True, asked=True)
             return
         if label.startswith("#"):
             self.cid = int(label[1:].split()[0])
@@ -504,11 +670,17 @@ class AppUI(ctk.CTk):
         ctx = self._ctx()
         rd = cs.readiness(ctx.candidate if ctx else None)
         lines = [("✅ " if ok else "❌ ") + label + ("" if ok else f"  →  {hint}") for label, ok, hint in rd["items"]]
-        head = "🟢 CANDIDATE READY TO SEND" if rd["ready"] else "🔴 CANDIDATE NOT READY"
-        messagebox.showinfo("Candidate Status", head + "\n\n" + "\n".join(lines))
+        who = "COMPANY" if ctx and ctx.is_company else "CANDIDATE"
+        head = f"🟢 {who} READY TO SEND" if rd["ready"] else f"🔴 {who} NOT READY"
+        messagebox.showinfo(f"{who.title()} Status", head + "\n\n" + "\n".join(lines))
 
     # ── CANDIDATE SETUP ──────────────────────────────────────────────────
-    def open_candidate_setup(self, new=False):
+    def open_candidate_setup(self, new=False, asked=False):
+        if not new and self.cid is not None and self._is_company():
+            self.open_company_setup(asked=asked)
+            return
+        if not asked and not self._keep_sending_ok("open Candidate Setup"):
+            return
         if new or self.cid is None:
             self.cid = cs.create_candidate()
             cs.set_active_candidate(self.cid)
@@ -525,6 +697,10 @@ class AppUI(ctk.CTk):
         status_chip.pack(side="left", padx=16)
 
         def delete_candidate():
+            if self._job_running(cid):
+                messagebox.showwarning("Delete Candidate", f"{c.get('name')} is still sending emails — stop the "
+                                       "sending first (⏹ Stop at the top).", parent=top)
+                return
             if messagebox.askyesno("Delete Candidate", f"Delete candidate “{c.get('name')}”, their templates and "
                                    "unsent drafts?  (Sent history is kept.)", parent=top):
                 cs.delete_candidate(cid)
@@ -537,7 +713,7 @@ class AppUI(ctk.CTk):
 
         def new_candidate():
             top.destroy()
-            self.open_candidate_setup(new=True)
+            self.open_candidate_setup(new=True, asked=True)
 
         ctk.CTkButton(hdr, text="🗑 Delete", width=90, command=delete_candidate, fg_color="#fee2e2",
                       hover_color="#fecaca", text_color="#991b1b").pack(side="right", padx=4)
@@ -547,7 +723,7 @@ class AppUI(ctk.CTk):
         tabs = ctk.CTkTabview(top, fg_color="#f9fafb", segmented_button_selected_color=INDIGO)
         tabs.pack(fill="both", expand=True, padx=14, pady=(0, 12))
         t_det = tabs.add("1. Details & Gmail")
-        t_res = tabs.add("2. Resume & Profile")
+        t_res = tabs.add("2. Resume")
         t_stat = tabs.add("3. Candidate Status")
 
         # ---------- Details & Gmail ----------
@@ -698,16 +874,16 @@ class AppUI(ctk.CTk):
         res_top = ctk.CTkFrame(t_res, fg_color="transparent")
         res_top.pack(fill="x", pady=(4, 4))
         resume_state = ctk.CTkLabel(res_top, text="", font=ctk.CTkFont(size=12, weight="bold"))
-        body = ctk.CTkFrame(t_res, fg_color="transparent")
-        body.pack(fill="both", expand=True)
+        ctk.CTkLabel(t_res, text="The resume is attached to every email. The email text comes from the "
+                                "Template Library.", text_color=GRAY, font=ctk.CTkFont(size=11)).pack(anchor="w", padx=8)
+        body = ctk.CTkFrame(t_res, fg_color="transparent")  # hidden profile panels live here (not shown)
         body.grid_columnconfigure(0, weight=1)
         body.grid_columnconfigure(1, weight=1)
         body.grid_rowconfigure(0, weight=1)
         summary_box = ctk.CTkTextbox(body, fg_color="#ffffff", border_color="#e5e7eb", border_width=1,
                                      font=ctk.CTkFont(size=11), wrap="word")
-        summary_box.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        # profile panels are hidden — emails come from the Template Library only
         edit = ctk.CTkScrollableFrame(body, fg_color="#ffffff", label_text="Review / edit extracted profile")
-        edit.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         prof_widgets = {}
 
         list_fields = [("Core Skills (one per line)", "skills", 90),
@@ -715,8 +891,7 @@ class AppUI(ctk.CTk):
                        ("Experience evidence used for highlights (one per line)", "evidence", 160),
                        ("Education", "education", 50), ("Certifications", "certifications", 50),
                        ("Languages", "languages", 40), ("Industry Experience", "industries", 40)]
-        str_fields = [("Location", "location"), ("Total Experience (e.g. 4.9+ years)", "total_experience"),
-                      ("Current / Recent Role", "current_role")]
+        str_fields = [("Location", "location"), ("Current / Recent Role", "current_role")]
 
         def fill_profile_views():
             cand = cs.get_candidate(cid)
@@ -778,9 +953,8 @@ class AppUI(ctk.CTk):
                     update_preview()
                     self.load_data()
                     if not err:
-                        messagebox.showinfo("Resume", "🟢 Resume Ready\n🟢 Candidate Profile created.\n\n"
-                                            "Please review the extracted profile on the right and click "
-                                            "“Save Profile”.", parent=top)
+                        messagebox.showinfo("Resume", "🟢 Resume Ready — it will be attached to the emails.",
+                                            parent=top)
                 self.after(0, done)
             threading.Thread(target=task, daemon=True).start()
 
@@ -812,17 +986,173 @@ class AppUI(ctk.CTk):
             self._offer_regenerate(top)
 
         resume_state.pack(side="left", padx=4)
-        ctk.CTkButton(res_top, text="💾 Save Profile", command=save_profile, fg_color=INDIGO,
-                      hover_color="#6366f1").pack(side="right", padx=4)
-        ctk.CTkButton(res_top, text="🔍 Re-analyze", command=reanalyze, fg_color="#e5e7eb", hover_color="#d1d5db",
-                      text_color="#1f2937").pack(side="right", padx=4)
         ctk.CTkButton(res_top, text="📄 Upload Resume", command=upload, fg_color="#059669",
                       hover_color=GREEN).pack(side="right", padx=4)
 
         fill_profile_views()
         refresh_status_views()
         if not c.get("resume_path"):
-            tabs.set("2. Resume & Profile")
+            tabs.set("2. Resume")
+
+    # ── COMPANY SETUP (business proposals) ───────────────────────────────
+    def open_company_setup(self, new=False, asked=False):
+        if not asked and not self._keep_sending_ok("open Company Setup"):
+            return
+        if new:
+            self.cid = cs.create_candidate("New Company", kind="company")
+            cs.set_active_candidate(self.cid)
+            self._build_filters()
+            self.load_data()
+        cid = self.cid
+        c = cs.get_candidate(cid)
+        top = self._top(f"Company Setup — {c.get('name')}", "900x620")
+
+        hdr = ctk.CTkFrame(top, fg_color="transparent")
+        hdr.pack(fill="x", padx=14, pady=(10, 4))
+        ctk.CTkLabel(hdr, text="🏢 Company Setup", font=ctk.CTkFont(size=17, weight="bold"),
+                     text_color=INDIGO).pack(side="left")
+        status_chip = ctk.CTkLabel(hdr, text="", font=ctk.CTkFont(size=12, weight="bold"))
+        status_chip.pack(side="left", padx=16)
+
+        def delete_company():
+            if self._job_running(cid):
+                messagebox.showwarning("Delete Company", f"{c.get('name')} is still sending emails — stop the "
+                                       "sending first (⏹ Stop at the top).", parent=top)
+                return
+            if messagebox.askyesno("Delete Company", f"Delete company “{c.get('name')}”, its templates and "
+                                   "unsent drafts?  (Sent history is kept.)", parent=top):
+                cs.delete_candidate(cid)
+                self.cid = cs.get_active_candidate_id()
+                if self.cid is not None:
+                    cs.set_active_candidate(self.cid)
+                top.destroy()
+                self._build_filters()
+                self.load_data()
+
+        def new_company():
+            top.destroy()
+            self.open_company_setup(new=True, asked=True)
+
+        ctk.CTkButton(hdr, text="🗑 Delete", width=90, command=delete_company, fg_color="#fee2e2",
+                      hover_color="#fecaca", text_color="#991b1b").pack(side="right", padx=4)
+        ctk.CTkButton(hdr, text="➕ New Company", width=130, command=new_company, fg_color="#e5e7eb",
+                      hover_color="#d1d5db", text_color="#1f2937").pack(side="right", padx=4)
+
+        det = ctk.CTkFrame(top, fg_color="#ffffff", corner_radius=8)
+        det.pack(fill="x", padx=14, pady=6)
+        det.grid_columnconfigure(1, weight=1)
+        det.grid_columnconfigure(3, weight=1)
+        entries = {}
+
+        def row_entry(r, col, label, key, placeholder="", show=None):
+            ctk.CTkLabel(det, text=label, text_color="#1f2937").grid(row=r, column=col, sticky="w", padx=8, pady=6)
+            e = ctk.CTkEntry(det, placeholder_text=placeholder, show=show, fg_color="#ffffff",
+                             border_color="#d1d5db", text_color="#1f2937")
+            e.grid(row=r, column=col + 1, sticky="ew", padx=8, pady=6)
+            if key and c.get(key) and c.get(key) != "New Company":
+                e.insert(0, str(c.get(key)))
+            entries[key or label] = e
+            return e
+
+        row_entry(0, 0, "Company Name *", "name", "Your company name")
+        row_entry(0, 2, "Contact Email", "email", "optional")
+        row_entry(1, 0, "Phone", "phone", "optional")
+        row_entry(2, 0, "Gmail Address *", "gmail_address", "name@gmail.com")
+        has_pw = bool(cs.get_app_password(cid))
+        pw_e = row_entry(2, 2, "Gmail App Password *", None,
+                         "Saved — leave blank to keep" if has_pw else "16-character App Password", show="•")
+        gmail_status = ctk.CTkLabel(det, text="", font=ctk.CTkFont(size=12, weight="bold"))
+        gmail_status.grid(row=3, column=1, sticky="w", padx=8)
+        ctk.CTkLabel(det, text="Use the 16-character Google App Password — never your normal Gmail password.",
+                     text_color=GRAY, font=ctk.CTkFont(size=10)).grid(row=3, column=2, columnspan=2, sticky="w",
+                                                                       padx=8)
+
+        bro = ctk.CTkFrame(top, fg_color="#eef2ff", corner_radius=8)
+        bro.pack(fill="x", padx=14, pady=6)
+        bro_lbl = ctk.CTkLabel(bro, text="", font=ctk.CTkFont(size=12, weight="bold"))
+        bro_lbl.pack(side="left", padx=10, pady=8)
+
+        status_box = ctk.CTkFrame(top, fg_color="#ffffff", corner_radius=8)
+        status_box.pack(fill="both", expand=True, padx=14, pady=6)
+
+        def refresh():
+            cand = cs.get_candidate(cid)
+            rd = cs.readiness(cand)
+            status_chip.configure(text="🟢 COMPANY READY TO SEND" if rd["ready"] else "🔴 COMPANY NOT READY",
+                                  text_color="#047857" if rd["ready"] else "#b91c1c")
+            gmail_status.configure(text="🟢 Gmail Connected" if rd["gmail_connected"] else "● Not connected",
+                                   text_color="#047857" if rd["gmail_connected"] else RED)
+            path = cand.get("resume_path") or ""
+            bro_lbl.configure(text=f"🟢 Brochure: 📎 {cand.get('resume_original_name')}  (attached to every email)"
+                              if path and os.path.exists(path) else "● No brochure uploaded",
+                              text_color="#047857" if path and os.path.exists(path) else RED)
+            for w in status_box.winfo_children():
+                w.destroy()
+            ctk.CTkLabel(status_box, text="COMPANY STATUS", font=ctk.CTkFont(size=14, weight="bold"),
+                         text_color=INDIGO).pack(anchor="w", padx=16, pady=(12, 6))
+            for label, ok, hint in rd["items"]:
+                ctk.CTkLabel(status_box, text=("✅  " if ok else "❌  ") + label + ("" if ok else f"   →  {hint}"),
+                             anchor="w", text_color="#065f46" if ok else "#991b1b").pack(anchor="w", padx=24, pady=1)
+            ctk.CTkButton(status_box, text="🧩 Open Sector Templates", fg_color="#7c3aed", hover_color="#8b5cf6",
+                          command=lambda: (top.destroy(), self.open_template_library())).pack(anchor="w", padx=16,
+                                                                                              pady=10)
+
+        def save(quiet=False) -> bool:
+            name = entries["name"].get().strip()
+            if not name:
+                messagebox.showerror("Company", "Company name is required.", parent=top)
+                return False
+            pw = pw_e.get().strip()
+            if pw and not cs.secret_store.is_valid_app_password(pw):
+                messagebox.showerror("Company", "The App Password must be the 16-character Google App Password.",
+                                     parent=top)
+                return False
+            cs.update_candidate(cid, {"name": name, "email": entries["email"].get().strip(),
+                                      "phone": entries["phone"].get().strip(),
+                                      "gmail_address": entries["gmail_address"].get().strip()},
+                                app_password=pw or None)
+            top.title(f"Company Setup — {name}")
+            refresh()
+            self.load_data()
+            if not quiet:
+                messagebox.showinfo("Company", "💾 Saved.", parent=top)
+            return True
+
+        def connect():
+            if not save(quiet=True):
+                return
+            gmail_status.configure(text="⏳ Testing…", text_color=BLUE)
+
+            def task():
+                ok, msg = cs.connect_and_test_gmail(cid)
+
+                def done():
+                    refresh()
+                    self.load_data()
+                    (messagebox.showinfo if ok else messagebox.showerror)("Gmail", msg, parent=top)
+                self.after(0, done)
+            threading.Thread(target=task, daemon=True).start()
+
+        def upload_brochure():
+            path = filedialog.askopenfilename(parent=top, filetypes=[("Brochure", "*.pdf *.docx *.pptx *.png *.jpg"),
+                                                                     ("All files", "*.*")])
+            if not path:
+                return
+            try:
+                cs.store_resume(cid, path, analyze=False)
+            except Exception as ex:
+                messagebox.showerror("Brochure", f"Could not save the brochure: {ex}", parent=top)
+                return
+            refresh()
+            self.load_data()
+
+        ctk.CTkButton(bro, text="📄 Upload Brochure", command=upload_brochure, fg_color="#059669",
+                      hover_color=GREEN).pack(side="right", padx=8, pady=8)
+        ctk.CTkButton(det, text="🔌 Connect & Test Gmail", command=connect, fg_color="#059669",
+                      hover_color=GREEN).grid(row=4, column=1, sticky="w", padx=8, pady=8)
+        ctk.CTkButton(det, text="💾 Save", command=save, fg_color=INDIGO, hover_color="#6366f1",
+                      height=34).grid(row=4, column=3, sticky="e", padx=8, pady=8)
+        refresh()
 
     def _offer_regenerate(self, parent=None):
         pending = [r for r in get_all_recruiters(self.cid) if r["status"] not in ("Sent", "Sending")]
@@ -837,6 +1167,8 @@ class AppUI(ctk.CTk):
             return
         cid = self.cid
         c = cs.get_candidate(cid)
+        company = cs.is_company(c)
+        n_slots = cs.COMPANY_TEMPLATE_SLOTS if company else cs.TEMPLATE_SLOTS
         top = self._top(f"Template Library — {c.get('name')}", "1040x800")
         hdr = ctk.CTkFrame(top, fg_color="transparent")
         hdr.pack(fill="x", padx=14, pady=(10, 0))
@@ -844,7 +1176,7 @@ class AppUI(ctk.CTk):
                      text_color="#7c3aed").pack(side="left")
         count_lbl = ctk.CTkLabel(hdr, text="", font=ctk.CTkFont(size=12, weight="bold"))
         count_lbl.pack(side="left", padx=14)
-        ctk.CTkLabel(top, text=("Paste 5 example emails (subject + Gmail draft).  They are STYLE references — tone, "
+        ctk.CTkLabel(top, text=COMPANY_TEMPLATE_HELP if company else ("Paste 5 example emails (subject + Gmail draft).  They are STYLE references — tone, "
                                 "structure, opening, highlight format, subject style.  Facts always come from the "
                                 "candidate's resume; every job is matched to the best of the 5 templates.\n"
                                 "Optional placeholders in examples: [Job Title], [Company], [Recruiter Name], "
@@ -860,8 +1192,15 @@ class AppUI(ctk.CTk):
         def show_template_resume(slot, lbl, rm_btn):
             t = next(x for x in cs.get_templates(cid) if x["slot"] == slot)
             if cs.template_has_resume(t):
-                lbl.configure(text=f"🟢 Template resume: 📎 {t.get('resume_original_name')}", text_color="#047857")
+                lbl.configure(text=f"🟢 {'Sector proposal' if company else 'Template resume'}: "
+                                   f"📎 {t.get('resume_original_name')}", text_color="#047857")
                 rm_btn.configure(state="normal")
+            elif company:
+                main = cs.get_candidate(cid).get("resume_original_name")
+                lbl.configure(text=f"● No sector proposal — attaches the brochure ({main})" if main else
+                              "● No proposal — upload one, or a brochure in 🏢 Company Setup",
+                              text_color="#b45309" if main else RED)
+                rm_btn.configure(state="disabled")
             else:
                 main = cs.get_candidate(cid).get("resume_original_name")
                 lbl.configure(text=f"● No template resume — uses main resume ({main})" if main else
@@ -869,14 +1208,20 @@ class AppUI(ctk.CTk):
                 rm_btn.configure(state="disabled")
 
         def upload_template_resume(slot, lbl, rm_btn):
-            path = filedialog.askopenfilename(parent=top, filetypes=[("Resume", "*.pdf *.docx *.txt")])
+            types = [("Proposal", "*.pdf *.docx *.pptx")] if company else [("Resume", "*.pdf *.docx *.txt")]
+            path = filedialog.askopenfilename(parent=top, filetypes=types)
             if not path:
                 return
-            lbl.configure(text="⏳ Analyzing resume…", text_color=BLUE)
+            size_mb = os.path.getsize(path) / (1024 * 1024)
+            if company and size_mb > 2 and not messagebox.askyesno(
+                    "Proposal size", f"This file is {size_mb:.1f} MB — keep proposals under 2 MB so they are not "
+                    "filtered as spam.  Use it anyway?", parent=top):
+                return
+            lbl.configure(text="⏳ Saving…" if company else "⏳ Analyzing resume…", text_color=BLUE)
 
             def task():
                 try:
-                    cs.store_template_resume(cid, slot, path)
+                    cs.store_template_resume(cid, slot, path, analyze=not company)
                     err = None
                 except Exception as ex:
                     err = str(ex)
@@ -892,23 +1237,27 @@ class AppUI(ctk.CTk):
             threading.Thread(target=task, daemon=True).start()
 
         def remove_template_resume(slot, lbl, rm_btn):
-            if messagebox.askyesno("Remove resume", f"Remove the resume from Template {slot}? Jobs matched to this "
-                                   "template will use the main resume.", parent=top):
+            if messagebox.askyesno("Remove", f"Remove the proposal from Sector {slot}? Its emails will attach the "
+                                   "brochure." if company else f"Remove the resume from Template {slot}? Jobs "
+                                   "matched to this template will use the main resume.", parent=top):
                 cs.remove_template_resume(cid, slot)
                 show_template_resume(slot, lbl, rm_btn)
                 self.load_data()
                 self._offer_regenerate(top)
         for t in cs.get_templates(cid):
-            tab = tabs.add(f"Template {t['slot']}")
+            tab = tabs.add(f"Sector {t['slot']}" if company else f"Template {t['slot']}")
             tab.grid_columnconfigure(1, weight=1)
             tab.grid_columnconfigure(3, weight=1)
             tab.grid_rowconfigure(4, weight=1)
             ctk.CTkLabel(tab, text="Template Name").grid(row=0, column=0, sticky="w", padx=6, pady=4)
-            name_e = ctk.CTkEntry(tab, placeholder_text="e.g. Business Development", fg_color="#ffffff")
+            name_e = ctk.CTkEntry(tab, placeholder_text="e.g. Restaurants" if company else "e.g. Business Development",
+                                  fg_color="#ffffff")
             name_e.grid(row=0, column=1, sticky="ew", padx=6, pady=4)
             name_e.insert(0, t.get("name") or "")
-            ctk.CTkLabel(tab, text="Role Category").grid(row=0, column=2, sticky="w", padx=6, pady=4)
-            cat_e = ctk.CTkEntry(tab, placeholder_text="e.g. Sales / BD", fg_color="#ffffff")
+            ctk.CTkLabel(tab, text="Sector words" if company else "Role Category").grid(row=0, column=2, sticky="w",
+                                                                                         padx=6, pady=4)
+            cat_e = ctk.CTkEntry(tab, placeholder_text="e.g. restaurant, hotel, cafe" if company else "e.g. Sales / BD",
+                                 fg_color="#ffffff")
             cat_e.grid(row=0, column=3, sticky="ew", padx=6, pady=4)
             cat_e.insert(0, t.get("role_category") or "")
             ctk.CTkLabel(tab, text="Example Subject").grid(row=1, column=0, sticky="w", padx=6, pady=4)
@@ -922,7 +1271,8 @@ class AppUI(ctk.CTk):
             rm_btn = ctk.CTkButton(res_f, text="✖ Remove", width=90, fg_color="#e5e7eb", hover_color="#d1d5db",
                                    text_color="#1f2937")
             rm_btn.pack(side="right", padx=6, pady=6)
-            up_btn = ctk.CTkButton(res_f, text="📄 Upload Resume for this Template", fg_color="#059669",
+            up_btn = ctk.CTkButton(res_f, text="📄 Upload Proposal for this Sector" if company else
+                                   "📄 Upload Resume for this Template", fg_color="#059669",
                                    hover_color=GREEN)
             up_btn.pack(side="right", padx=6, pady=6)
             show_template_resume(t["slot"], res_lbl, rm_btn)
@@ -933,21 +1283,47 @@ class AppUI(ctk.CTk):
             body_t = ctk.CTkTextbox(tab, fg_color="#ffffff", border_color="#d1d5db", border_width=1, wrap="word")
             body_t.grid(row=4, column=0, columnspan=4, sticky="nsew", padx=6, pady=4)
             body_t.insert("1.0", t.get("example_body") or "")
-            widgets.append((t["slot"], name_e, cat_e, subj_e, body_t))
+            follow_t = None
+            if company:  # the ONE reminder, sent only when set — "Re: <subject>" in the same thread
+                ctk.CTkLabel(tab, text="Follow-up message (the one reminder — sent only if you set it)").grid(
+                    row=5, column=0, columnspan=4, sticky="w", padx=6)
+                follow_t = ctk.CTkTextbox(tab, height=150, fg_color="#ffffff", border_color="#d1d5db",
+                                          border_width=1, wrap="word")
+                follow_t.grid(row=6, column=0, columnspan=4, sticky="nsew", padx=6, pady=4)
+                follow_t.insert("1.0", t.get("followup_body") or DEFAULT_FOLLOWUPS.get(t["slot"], ""))
+                ctk.CTkLabel(tab, text="Sector mapping — words in a lead list's sector column that pick this template "
+                                       "(comma separated; add more any time)").grid(row=7, column=0, columnspan=4,
+                                                                                    sticky="w", padx=6)
+                map_e = ctk.CTkEntry(tab, fg_color="#ffffff")
+                map_e.grid(row=8, column=0, columnspan=4, sticky="ew", padx=6, pady=(0, 6))
+                mapping = t.get("sector_mapping")
+                map_e.insert(0, mapping if mapping is not None else
+                             lead_parser.DEFAULT_SECTOR_MAPPING.get(t["slot"], ""))
+                follow_t = (follow_t, map_e)
+            widgets.append((t["slot"], name_e, cat_e, subj_e, body_t, follow_t))
 
         def update_count():
             n = sum(cs.template_configured(t) for t in cs.get_templates(cid))
-            count_lbl.configure(text=f"{'🟢' if n == 5 else '🟠'} {n}/5 configured",
-                                text_color="#047857" if n == 5 else "#b45309")
+            full = n >= 1 if company else n == n_slots
+            count_lbl.configure(text=f"{'🟢' if full else '🟠'} {n}/{n_slots} configured",
+                                text_color="#047857" if full else "#b45309")
 
         def save_all():
-            for slot, name_e, cat_e, subj_e, body_t in widgets:
-                cs.save_template(cid, slot, name_e.get(), cat_e.get(), subj_e.get(), body_t.get("1.0", "end-1c"))
+            for slot, name_e, cat_e, subj_e, body_t, extra in widgets:
+                follow_t, map_e = extra if extra else (None, None)
+                cs.save_template(cid, slot, name_e.get(), cat_e.get(), subj_e.get(), body_t.get("1.0", "end-1c"),
+                                 follow_t.get("1.0", "end-1c") if follow_t else None,
+                                 map_e.get() if map_e else None)
             update_count()
             self.load_data()
-            missing = [str(s) for s, n, _c, sj, b in widgets
+            missing = [str(s) for s, n, _c, sj, b, _f in widgets
                        if not (n.get().strip() and sj.get().strip() and b.get("1.0", "end-1c").strip())]
-            if missing:
+            if company:
+                n = len(widgets) - len(missing)
+                (messagebox.showinfo if n else messagebox.showwarning)(
+                    "Templates saved", f"🟢 {n} sector template(s) ready." if n else
+                    "Saved. Fill name, subject and email body for at least one sector.", parent=top)
+            elif missing:
                 messagebox.showwarning("Templates saved", "Saved. Still incomplete: template " + ", ".join(missing) +
                                        " (needs name, subject and Gmail draft).", parent=top)
             else:
@@ -962,6 +1338,443 @@ class AppUI(ctk.CTk):
                       text_color="#1f2937", height=36, width=90).pack(side="right", padx=4)
         update_count()
 
+    # ── SENT & FOLLOW-UPS (company mode) ─────────────────────────────────
+    def _build_fu_bar(self, holder):
+        self.fu_frame = ctk.CTkFrame(holder, fg_color="#f0fdf4", corner_radius=10, border_color="#bbf7d0",
+                                     border_width=1)
+        ctk.CTkLabel(self.fu_frame, text="📬 Sent & Follow-ups", font=ctk.CTkFont(size=12, weight="bold"),
+                     text_color="#065f46").pack(side="left", padx=(12, 6), pady=6)
+        self._fu_btns = {}
+        for tab in followups.TABS:
+            b = ctk.CTkButton(self.fu_frame, text=tab, height=26, width=40, font=ctk.CTkFont(size=11),
+                              fg_color="#ffffff", hover_color="#dcfce7", text_color="#065f46", border_width=1,
+                              border_color="#bbf7d0", command=lambda t=tab: self.open_followups(t))
+            b.pack(side="left", padx=2, pady=6)
+            self._fu_btns[tab] = b
+        self.fu_badge = ctk.CTkButton(self.fu_frame, text="", height=26, font=ctk.CTkFont(size=11, weight="bold"),
+                                      fg_color="#fef3c7", hover_color="#fde68a", text_color="#92400e",
+                                      command=lambda: self._fu_alert(force=True))
+
+    def _refresh_fu_bar(self, ctx):
+        if ctx is None or not ctx.is_company:
+            self.fu_frame.pack_forget()
+            return
+        self.fu_frame.pack(fill="x", pady=(6, 0))
+        counts = followups.tab_counts(ctx.id)
+        for tab, b in self._fu_btns.items():
+            b.configure(text=f"{tab} ({counts[tab]})")
+        n = len(followups.needs_action(ctx.id)) + len(followups.due_reminders(ctx.id))
+        if n:
+            self.fu_badge.configure(text=f"⏰ {n} need action")
+            self.fu_badge.pack(side="right", padx=10, pady=6)
+        else:
+            self.fu_badge.pack_forget()
+
+    def _fu_company_id(self):
+        ctx = self._ctx()
+        return ctx.id if ctx is not None and ctx.is_company else None
+
+    def _fu_tick(self):
+        """Every minute: due reminders (approval or auto-send); every hour: the "no reply in 3+ days" alert."""
+        try:
+            cid = self._fu_company_id()
+            if cid is not None and not getattr(self, "_fu_busy", False):
+                due = followups.due_reminders(cid)
+                new = [r for r in due if r["id"] not in self._fu_notified]
+                if due and followups.reminder_mode() == "auto":
+                    overdue = [r for r in due if (followups._parse(r.get("reminder_due_at")) or self._fu_started)
+                               < self._fu_started]
+                    if overdue and new:
+                        self._fu_notified.update(r["id"] for r in due)
+                        if messagebox.askyesno("Reminders", f"⏰ {len(due)} reminder(s) are overdue (Tracjet was "
+                                               "closed on the due day).  Send now?"):
+                            self._fu_send([r["id"] for r in due])
+                    elif not overdue:
+                        self._fu_send([r["id"] for r in due])
+                elif new:
+                    self._fu_notified.update(r["id"] for r in new)
+                    if messagebox.askyesno("Reminders", f"⏰ {len(due)} reminder(s) are due and waiting for your "
+                                           "approval.  Review them now?"):
+                        self.open_followups("Reminder Scheduled")
+                if time.time() - self._fu_last_alert >= 3600:
+                    self._fu_last_alert = time.time()
+                    self._fu_alert()
+        except Exception as e:
+            logging.getLogger(__name__).error(f"follow-up check failed: {e}")
+        self.after(60_000, self._fu_tick)
+
+    def _fu_alert(self, force=False):
+        cid = self._fu_company_id()
+        if cid is None:
+            return
+        rows = followups.needs_action(cid)
+        if not rows:
+            if force:
+                due = followups.due_reminders(cid)
+                if due:
+                    self.open_followups("Reminder Scheduled")
+            return
+        ids = [r["id"] for r in rows]
+        top = self._top("Follow-ups", "560x230")
+        top.grab_set()
+        ctk.CTkLabel(top, text=f"⏰ {len(rows)} compan{'y' if len(rows) == 1 else 'ies'} haven't replied in 3+ days.",
+                     font=ctk.CTkFont(size=15, weight="bold"), text_color="#92400e").pack(pady=(22, 6))
+        ctk.CTkLabel(top, text="No reminder is set for them yet.", text_color=GRAY).pack()
+        bf = ctk.CTkFrame(top, fg_color="transparent")
+        bf.pack(pady=18)
+
+        def act(fn):
+            top.destroy()
+            fn()
+
+        def skip():
+            if messagebox.askyesno("Skip", f"Close these {len(ids)} without a reminder?  They will never be emailed "
+                                   "again."):
+                followups.close(ids)
+                self.load_data()
+        ctk.CTkButton(bf, text="Check replies now", width=130,
+                      command=lambda: act(lambda: self._fu_check(ids))).pack(side="left", padx=4)
+        ctk.CTkButton(bf, text="Review & set reminders", width=160, fg_color="#059669", hover_color=GREEN,
+                      command=lambda: act(lambda: self.open_followups("Day 3+"))).pack(side="left", padx=4)
+        ctk.CTkButton(bf, text="Remind me tomorrow", width=130, fg_color="#e5e7eb", hover_color="#d1d5db",
+                      text_color="#1f2937", command=lambda: act(lambda: (
+                          followups.snooze(ids, datetime.now() + timedelta(days=1)), self.load_data()))).pack(
+            side="left", padx=4)
+        ctk.CTkButton(bf, text="Skip these", width=90, fg_color="#fee2e2", hover_color="#fecaca",
+                      text_color="#991b1b", command=lambda: act(skip)).pack(side="left", padx=4)
+
+    def _fu_check(self, ids=None, parent=None, then=None):
+        cid = self._fu_company_id()
+        if cid is None:
+            return
+        self._set_status("📬 Checking replies in Gmail…", BLUE)
+
+        def task():
+            s = followups.check_replies(cid, ids)
+
+            def done():
+                self._set_status("Ready")
+                if s["error"]:
+                    messagebox.showerror("Check replies", s["error"], parent=parent)
+                else:
+                    messagebox.showinfo("Check replies", f"Checked {s['checked']} compan"
+                                        f"{'y' if s['checked'] == 1 else 'ies'}: {s['replied']} replied, "
+                                        f"{s['no_reply']} no reply, {s['bounced']} bounced, {s['stop']} STOP.",
+                                        parent=parent)
+                self.load_data()
+                if then:
+                    then()
+            self.after(0, done)
+        threading.Thread(target=task, daemon=True).start()
+
+    def _fu_send(self, ids, parent=None, then=None):
+        cid = self._fu_company_id()
+        if cid is None or not ids:
+            return
+        self._fu_busy = True
+        self._set_status(f"📤 Sending {len(ids)} reminder(s) — checking replies first…", BLUE)
+
+        def task():
+            try:
+                s = followups.send_reminders(cid, ids)
+            except Exception as e:
+                s = {"sent": 0, "not_needed": 0, "skipped": [], "error": str(e)[:200]}
+
+            def done():
+                self._fu_busy = False
+                self._set_status("Ready")
+                lines = [f"✅ Reminders sent: {s['sent']}", f"🚫 Not needed (replied): {s['not_needed']}"]
+                lines += [f"• #{rid}: {why}" for rid, why in s["skipped"][:8]]
+                if s["error"]:
+                    lines.insert(0, "⚠ " + s["error"])
+                (messagebox.showwarning if s["error"] else messagebox.showinfo)("Reminders", "\n".join(lines),
+                                                                                parent=parent)
+                self.load_data()
+                if then:
+                    then()
+            self.after(0, done)
+        threading.Thread(target=task, daemon=True).start()
+
+    def open_followups(self, tab="Day 3+"):
+        cid = self._fu_company_id()
+        if cid is None:
+            messagebox.showinfo("Follow-ups", "Select a company (🏢) to see its sent emails and follow-ups.")
+            return
+        top = self._top("📬 Sent & Follow-ups", "1280x660")
+        hdr = ctk.CTkFrame(top, fg_color="transparent")
+        hdr.pack(fill="x", padx=12, pady=(10, 4))
+        tab_var = tk.StringVar(value=tab)
+        seg = ctk.CTkSegmentedButton(hdr, values=followups.TABS, variable=tab_var, command=lambda _v: fill(),
+                                     selected_color="#059669", selected_hover_color=GREEN)
+        seg.pack(side="left")
+        settings = load_settings()
+        mode_var = tk.StringVar(value="Auto-send at Day 3" if settings.get("reminder_mode") == "auto"
+                                else "Ask me")
+        waits = {"3 days": 4320, "TEST: 3 minutes": 3}
+        cur_wait = int(settings.get("followup_wait_minutes") or 4320)
+        wait_var = tk.StringVar(value=next((k for k, v in waits.items() if v == cur_wait), f"{cur_wait} minutes"))
+
+        def save_settings_(*_):
+            s = load_settings()
+            s["reminder_mode"] = "auto" if mode_var.get().startswith("Auto") else "ask"
+            s["followup_wait_minutes"] = waits.get(wait_var.get(), cur_wait)
+            save_settings(s)
+            fill()
+        ctk.CTkOptionMenu(hdr, values=list(waits), variable=wait_var, command=save_settings_, width=150).pack(
+            side="right", padx=4)
+        ctk.CTkLabel(hdr, text="Wait:").pack(side="right")
+        ctk.CTkOptionMenu(hdr, values=["Ask me", "Auto-send at Day 3"], variable=mode_var, command=save_settings_,
+                          width=170).pack(side="right", padx=4)
+        ctk.CTkLabel(hdr, text="Reminder mode:").pack(side="right")
+
+        cols = ("ID", "Company", "Email", "Sector", "Sent on", "Days", "Reply", "Reminder")
+        frame = ctk.CTkFrame(top, fg_color="transparent")
+        frame.pack(fill="both", expand=True, padx=12, pady=4)
+        tree = ttk.Treeview(frame, columns=cols, show="headings", style="E.Treeview", selectmode="extended")
+        widths = {"ID": 45, "Company": 200, "Email": 230, "Sector": 170, "Sent on": 130, "Days": 50,
+                  "Reply": 100, "Reminder": 200}
+        for c in cols:
+            tree.heading(c, text=c)
+            tree.column(c, width=widths[c], minwidth=40)
+        tree.pack(side="left", fill="both", expand=True)
+        sbar = ctk.CTkScrollbar(frame, command=tree.yview)
+        sbar.pack(side="right", fill="y")
+        tree.configure(yscrollcommand=sbar.set)
+        info = ctk.CTkLabel(top, text="", text_color=GRAY, font=ctk.CTkFont(size=11), anchor="w")
+        info.pack(fill="x", padx=14)
+
+        def fill():
+            tree.delete(*tree.get_children())
+            now = datetime.now()
+            counts = followups.tab_counts(cid, now)
+            seg.configure(values=[f"{t}" for t in followups.TABS])
+            for r in followups.rows_for_tab(cid, tab_var.get(), now):
+                tree.insert("", "end", iid=str(r["id"]), values=(
+                    r["id"], r.get("company") or "—", r.get("email"), r.get("template_name") or "—",
+                    (r.get("sent_at") or "")[:16], followups.days_since(r, now), followups.reply_label(r),
+                    followups.reminder_label(r)))
+            due = {r["id"] for r in followups.due_reminders(cid, now)}
+            info.configure(text=f"{tab_var.get()}: {len(tree.get_children())} — " + "   ".join(
+                f"{t} {n}" for t, n in counts.items()) + (f"     ⏰ {len(due)} reminder(s) due for approval"
+                                                         if due else "") +
+                "     Select rows (Ctrl/Shift-click) for row actions.")
+            self._refresh_fu_bar(self._ctx())
+
+        def selected():
+            return [int(i) for i in tree.selection()]
+
+        def need_sel():
+            ids = selected()
+            if not ids:
+                messagebox.showinfo("Follow-ups", "Select one or more rows first.", parent=top)
+            return ids
+
+        def set_reminder(ids):
+            if not ids:
+                return
+            done, skipped = followups.schedule_reminders(cid, ids)
+            messagebox.showinfo("Set Reminder", f"⏰ {done} reminder(s) scheduled for Day 3 after the original "
+                                f"email (one per company, never more)." + (f"\n{skipped} skipped — already "
+                                "replied, reminded, closed or blocked." if skipped else "") +
+                                ("\n\nReminder mode is “Ask me”: a due reminder waits for your approval."
+                                 if followups.reminder_mode() == "ask" else ""), parent=top)
+            fill()
+
+        def approve():
+            ids = need_sel()
+            if not ids:
+                return
+            due = {r["id"] for r in followups.due_reminders(cid)}
+            ready = [i for i in ids if i in due]
+            if not ready:
+                messagebox.showinfo("Approve & Send", "None of the selected reminders is due yet — they wait until "
+                                    "Day 3 after the original email.", parent=top)
+                return
+            if messagebox.askyesno("Approve & Send", f"Send {len(ready)} reminder(s) now?  Replies are re-checked "
+                                   "first; anyone who replied is skipped.", parent=top):
+                self._fu_send(ready, parent=top, then=fill)
+
+        def view():
+            ids = need_sel()
+            if not ids:
+                return
+            r = get_recruiter(ids[0])
+            t = next((x for x in cs.get_templates(cid) if x.get("id") == r.get("template_id")), None)
+            subj, rem = followups.reminder_content(r, t, cs.get_candidate(cid))
+            win = self._top(f"Email — {r.get('company') or r.get('email')}", "820x640")
+            box = ctk.CTkTextbox(win, wrap="word", fg_color="#ffffff")
+            box.pack(fill="both", expand=True, padx=10, pady=10)
+            box.insert("1.0", f"To: {r.get('email')}\nSent: {r.get('sent_at')}\nSubject: {r.get('generated_subject')}"
+                       f"\nMessage-ID: {r.get('message_id') or '— (sent before tracking)'}\n"
+                       f"Reply: {followups.reply_label(r)}   Reminder: {followups.reminder_label(r)}\n\n"
+                       f"{r.get('generated_body') or ''}\n\n──────── Reminder ({subj}) ────────\n\n"
+                       f"{rem or '— this sector has no Follow-up message (🧩 Template Library)'}")
+            box.configure(state="disabled")
+
+        def edit_reminder():
+            ids = need_sel()
+            if not ids:
+                return
+            r = get_recruiter(ids[0])
+            if r.get("reminder_status") == followups.SENT:
+                messagebox.showinfo("Edit", "That reminder was already sent.", parent=top)
+                return
+            t = next((x for x in cs.get_templates(cid) if x.get("id") == r.get("template_id")), None)
+            _subj, rem = followups.reminder_content(r, t, cs.get_candidate(cid))
+            win = self._top(f"Edit reminder — {r.get('company') or r.get('email')}", "760x560")
+            box = ctk.CTkTextbox(win, wrap="word", fg_color="#ffffff")
+            box.pack(fill="both", expand=True, padx=10, pady=10)
+            box.insert("1.0", rem)
+
+            def save():
+                followups.save_reminder_body(r["id"], box.get("1.0", "end-1c"))
+                win.destroy()
+                fill()
+            ctk.CTkButton(win, text="💾 Save reminder", command=save).pack(pady=(0, 10))
+
+        def bulk(fn, ids, ask=None):
+            if ids and (ask is None or messagebox.askyesno("Follow-ups", ask, parent=top)):
+                fn(ids)
+                fill()
+
+        rows_f = ctk.CTkFrame(top, fg_color="transparent")
+        rows_f.pack(fill="x", padx=12, pady=(4, 2))
+        ctk.CTkLabel(rows_f, text="Selected:", font=ctk.CTkFont(size=11, weight="bold")).pack(side="left", padx=4)
+        for text, cmd, color in [
+            ("Check reply", lambda: need_sel() and self._fu_check(selected(), top, fill), None),
+            ("⏰ Set Reminder", lambda: set_reminder(need_sel()), ("#059669", GREEN)),
+            ("✔ Mark as replied", lambda: bulk(followups.mark_replied, need_sel()), None),
+            ("👁 View email", view, None),
+            ("✏ Edit reminder", edit_reminder, None),
+            ("📤 Approve & Send", approve, ("#dc2626", RED)),
+            ("✖ Cancel reminder", lambda: bulk(followups.cancel_reminders, need_sel()), None),
+            ("Skip (close)", lambda: bulk(followups.close, need_sel(), "Close the selected companies?  They will "
+                                          "never be emailed again."), None),
+        ]:
+            kw = dict(fg_color=color[0], hover_color=color[1]) if color else \
+                dict(fg_color="#e5e7eb", hover_color="#d1d5db", text_color="#1f2937")
+            ctk.CTkButton(rows_f, text=text, command=cmd, height=30, width=110, **kw).pack(side="left", padx=3)
+
+        bulk_f = ctk.CTkFrame(top, fg_color="transparent")
+        bulk_f.pack(fill="x", padx=12, pady=(2, 10))
+        ctk.CTkLabel(bulk_f, text="This tab:", font=ctk.CTkFont(size=11, weight="bold")).pack(side="left", padx=4)
+
+        def tab_ids():
+            return [int(i) for i in tree.get_children()]
+        ctk.CTkButton(bulk_f, text="📬 Check replies for all", height=30,
+                      command=lambda: tab_ids() and self._fu_check(tab_ids(), top, fill)).pack(side="left", padx=3)
+        ctk.CTkButton(bulk_f, text="⏰ Set Reminder for all “No reply”", height=30, fg_color="#059669",
+                      hover_color=GREEN, command=lambda: set_reminder(
+                          [r["id"] for r in followups.rows_for_tab(cid, tab_var.get()) if followups.can_remind(r)]
+                      )).pack(side="left", padx=3)
+        ctk.CTkButton(bulk_f, text="Close", height=30, width=90, fg_color="#e5e7eb", hover_color="#d1d5db",
+                      text_color="#1f2937", command=top.destroy).pack(side="right", padx=3)
+        tree.bind("<Double-1>", lambda _e: view())
+        fill()
+
+
+    # ── COMPANY LEAD LIST: preview before adding ─────────────────────────
+    def _open_lead_preview(self, raw):
+        ctx = self._ctx()
+        cid = ctx.id
+        known = {(r.get("email") or "").strip().lower() for r in get_all_recruiters(cid)}
+        conn = get_db()
+        known |= {(row[0] or "").strip().lower() for row in conn.execute(
+            "SELECT recipient FROM logs WHERE status='Sent' AND candidate_id=?", (cid,)).fetchall()}
+        conn.close()
+        blocked = set(cs.do_not_email_list())
+        templates = ctx.templates
+        top = self._top("Lead list — preview before adding", "1240x700")
+        first_var = tk.BooleanVar(value=bool(load_settings().get("leads_first_email_only", True)))
+        head = ctk.CTkFrame(top, fg_color="transparent")
+        head.pack(fill="x", padx=12, pady=(10, 4))
+        summary_lbl = ctk.CTkLabel(head, text="", font=ctk.CTkFont(size=14, weight="bold"), text_color=INDIGO,
+                                   anchor="w", justify="left")
+        summary_lbl.pack(side="left", fill="x", expand=True)
+        cols = ("#", "Company", "Email", "Sector (from list)", "Template", "Recruiter")
+        frame = ctk.CTkFrame(top, fg_color="transparent")
+        frame.pack(fill="both", expand=True, padx=12, pady=4)
+        tree = ttk.Treeview(frame, columns=cols, show="headings", style="E.Treeview", selectmode="extended")
+        for c, w in zip(cols, (45, 280, 260, 200, 230, 90)):
+            tree.heading(c, text=c)
+            tree.column(c, width=w, minwidth=40)
+        tree.tag_configure("review", foreground="#b45309")
+        tree.pack(side="left", fill="both", expand=True)
+        sbar = ctk.CTkScrollbar(frame, command=tree.yview)
+        sbar.pack(side="right", fill="y")
+        tree.configure(yscrollcommand=sbar.set)
+        state = {"result": None}
+
+        def parse():
+            s = load_settings()
+            s["leads_first_email_only"] = bool(first_var.get())
+            save_settings(s)
+            state["result"] = lead_parser.parse_leads(raw, templates, known, blocked, first_var.get())
+            redraw()
+
+        def redraw():
+            res = state["result"]
+            for lead in res["leads"]:  # recount after manual edits
+                lead["template_name"] = lead["template"]["name"] if lead.get("template") else lead_parser.NEEDS_REVIEW
+            res["summary"] = {}
+            for lead in res["leads"]:
+                res["summary"][lead["template_name"]] = res["summary"].get(lead["template_name"], 0) + 1
+            summary_lbl.configure(text=lead_parser.summary_text(res))
+            tree.delete(*tree.get_children())
+            for i, lead in enumerate(res["leads"]):
+                tree.insert("", "end", iid=str(i), values=(i + 1, lead["company"], lead["email"],
+                            lead["sector_text"] or "—", lead["template_name"], pipeline.SIR_MADAM),
+                            tags=("review",) if not lead.get("template") else ())
+            add_btn.configure(text=f"➕ Add {len(res['leads'])} leads as drafts", state="normal" if res["leads"]
+                              else "disabled")
+
+        def on_double(e):
+            row, col = tree.identify_row(e.y), tree.identify_column(e.x)
+            if not row:
+                return
+            lead = state["result"]["leads"][int(row)]
+            if col == "#2":  # Company — edit in place
+                from tkinter import simpledialog
+                new = simpledialog.askstring("Company", "Company name:", initialvalue=lead["company"], parent=top)
+                if new and new.strip():
+                    lead["company"], lead["company_source"] = new.strip(), "manual"
+                    redraw()
+            elif col == "#5":  # Template — choose by hand (e.g. a Needs Review row)
+                menu = tk.Menu(top, tearoff=0)
+                for t in templates:
+                    menu.add_command(label=t["name"], command=lambda t=t: (lead.update(template=t), redraw()))
+                menu.add_command(label="— Needs Review —", command=lambda: (lead.update(template=None), redraw()))
+                menu.tk_popup(e.x_root, e.y_root)
+        tree.bind("<Double-1>", on_double)
+
+        def add():
+            res = state["result"]
+            review = sum(1 for l in res["leads"] if not l.get("template"))
+            if review and not messagebox.askyesno("Add leads", f"{review} lead(s) are Needs Review (no template). "
+                                                  "Add them anyway?  They are not drafted until you pick a "
+                                                  "template.", parent=top):
+                return
+            out = pipeline.add_leads(self._ctx(), res["leads"])
+            top.destroy()
+            self._show_table()
+            self.load_data()
+            messagebox.showinfo("Leads added", f"➕ {out['added']} lead(s) added and drafted.\nNothing was sent — "
+                                "review the drafts, then use SEND ELIGIBLE when you are ready.")
+
+        foot = ctk.CTkFrame(top, fg_color="transparent")
+        foot.pack(fill="x", padx=12, pady=(4, 12))
+        ctk.CTkCheckBox(foot, text="Only first email per company", variable=first_var, command=parse).pack(
+            side="left", padx=4)
+        ctk.CTkLabel(foot, text="Double-click Company to edit • double-click Template to choose one",
+                     text_color=GRAY, font=ctk.CTkFont(size=11)).pack(side="left", padx=12)
+        add_btn = ctk.CTkButton(foot, text="➕ Add", command=add, fg_color="#059669", hover_color=GREEN, height=36)
+        add_btn.pack(side="right", padx=4)
+        ctk.CTkButton(foot, text="Cancel", command=top.destroy, fg_color="#e5e7eb", hover_color="#d1d5db",
+                      text_color="#1f2937", height=36, width=90).pack(side="right", padx=4)
+        parse()
+
+
+
     # ── PASTE LINKEDIN JOBS ──
     def open_paste_window(self):
         if not self._require_candidate():
@@ -970,7 +1783,7 @@ class AppUI(ctk.CTk):
         if not ctx.templates:
             messagebox.showwarning("Templates", "Add your example templates first (🧩 Template Library).")
             return
-        if not ctx.profile:
+        if not ctx.profile and not ctx.is_company:
             messagebox.showwarning("Resume", "Upload and analyze the candidate's resume first (👤 Candidate Setup).")
             return
         self._hide_table()
@@ -1014,6 +1827,10 @@ class AppUI(ctk.CTk):
         if len(raw.strip()) < 10:
             messagebox.showwarning("Empty", "Please paste some text first.")
             return
+        ctx = self._ctx()
+        if ctx is not None and ctx.is_company:  # lead list → preview → Add (drafts only)
+            self._open_lead_preview(raw)
+            return
 
         self._set_status("Analyzing & generating...", BLUE)
         self.generation_cancelled = False
@@ -1048,9 +1865,10 @@ class AppUI(ctk.CTk):
             if not self.generation_cancelled:
                 self.after(0, lambda: (prog_lbl.configure(text=f"{text} ({int(frac * 100)}%)"), prog_bar.set(frac)))
 
+        ctx = self._ctx()  # fixed now: switching candidate mid-paste must not move these jobs to someone else
+
         def task():
             try:
-                ctx = self._ctx()
                 res = pipeline.ingest_bulk_text(raw, ctx, self.settings.get("openai_api_key", ""),
                                                 bool(self.settings.get("use_openai_drafting")), progress,
                                                 lambda: self.generation_cancelled)
@@ -1068,16 +1886,23 @@ class AppUI(ctk.CTk):
                     prog_container.destroy()
                     self._show_table()
                     self._build_filters()
-                    self.load_data()
                     self._set_status("Ready")
-                    k = self.counts
-                    messagebox.showinfo("Jobs processed", (
-                        f"Analyzed {res['parsed']} job(s) — {res['new']} new, "
-                        f"{res['parsed'] - res['new']} already in the list.\n\n"
-                        f"🟢 Ready to Send: {k.get('ready', 0)}\n🟠 Needs Review: {k.get('needs_review', 0)}\n"
-                        f"⚪ Filtered Out: {k.get('filtered', 0)}\n\n"
-                        "Next: choose Location / Experience filters → Apply Filters → review → "
-                        "SEND ELIGIBLE EMAILS."))
+
+                    def report():
+                        name = ctx.candidate.get("name") or f"#{ctx.id}"
+                        head = (f"{name}: analyzed {res['parsed']} job(s) — {res['new']} new, "
+                                f"{res['parsed'] - res['new']} already in the list.")
+                        if self.cid != ctx.id:  # user switched candidate meanwhile — counts on screen are not theirs
+                            messagebox.showinfo("Jobs processed", head + f"\n\nSelect {name} to review and send.")
+                            return
+                        k = self.counts
+                        messagebox.showinfo("Jobs processed", (
+                            head + "\n\n"
+                            f"🟢 Ready to Send: {k.get('ready', 0)}\n🟠 Needs Review: {k.get('needs_review', 0)}\n"
+                            f"⚪ Filtered Out: {k.get('filtered', 0)}\n\n"
+                            "Next: choose Location / Experience filters → Apply Filters → review → "
+                            "SEND ELIGIBLE EMAILS."))
+                    self.load_data(then=report)
                 self.after(0, done)
             except Exception as e:
                 print(f"Extraction error: {e}")
@@ -1133,8 +1958,7 @@ class AppUI(ctk.CTk):
                 if err:
                     messagebox.showerror("Resume", f"Could not read the resume: {err}")
                 else:
-                    messagebox.showinfo("Resume", "🟢 Resume Ready — analyzed end-to-end.\nReview the profile in "
-                                                  "👤 Candidate Setup → Resume & Profile.")
+                    messagebox.showinfo("Resume", "🟢 Resume Ready — it will be attached to the emails.")
                     self._offer_regenerate()
             self.after(0, done)
         threading.Thread(target=task, daemon=True).start()
@@ -1143,7 +1967,7 @@ class AppUI(ctk.CTk):
         if not self._require_candidate():
             return
         ctx = self._ctx()
-        if not ctx.templates or not ctx.profile:
+        if not ctx.templates or not (ctx.profile or ctx.is_company):
             messagebox.showwarning("Setup", "Configure the resume and templates first.")
             return
         path = filedialog.askopenfilename(filetypes=[("CSV", "*.csv")])
@@ -1221,18 +2045,22 @@ class AppUI(ctk.CTk):
             messagebox.showinfo("Already sending", "Emails are already being sent for this candidate — see the "
                                                    "progress bar next to Refresh.")
             return
-        cfg = self.apply_filters(quiet=True)
-        if cfg is None:
+        cid = self.cid
+        cfg = self.apply_filters(quiet=True, then=lambda: cid == self.cid and self._open_send_preview(cfg))
+
+    def _open_send_preview(self, cfg):
+        """Runs after the background refresh: the eligible rows come from its fresh results
+        (send_eligible still re-checks every email right before sending it)."""
+        if cfg is None or self._job_running(self.cid):
             return
         ctx = self._ctx()
         if not ctx.readiness["ready"]:
             messagebox.showerror("🔴 Candidate not ready", "Fix these before sending:\n\n• " +
                                  "\n• ".join(ctx.readiness["missing"]))
             return
-        recs = get_all_recruiters(self.cid)
-        evals = {r["id"]: pipeline.evaluate_record(r, ctx, cfg) for r in recs}
-        recruits = [r for r in recs if evals[r["id"]]["eligible"]]
         k = self.counts
+        ready = set(k.get("ready_ids") or [])
+        recruits = [r for r in get_all_recruiters(self.cid) if r["id"] in ready]
         if not recruits:
             messagebox.showinfo("Nothing eligible", (
                 f"No emails are eligible to send.\n\nFiltered Out: {k.get('filtered', 0)}   "
@@ -1349,13 +2177,18 @@ class AppUI(ctk.CTk):
         base_sent, base_failed = self._candidate_send_counts(cid)
 
         def on_progress(done, total, current):
+            if done and done != job["done"]:  # time the last 10 emails for the live speed readout
+                job.setdefault("stamps", []).append(time.monotonic())
+                del job["stamps"][:-11]
             job.update(done=done, total=total, current=current)
 
         def on_update():
             # cheap counter refresh from the DB; the full table reload only for the visible candidate
             s, f = self._candidate_send_counts(cid)
             job.update(sent=max(0, s - base_sent), failed=max(0, f - base_failed))
-            if cid == self.cid:
+            now = time.monotonic()
+            if cid == self.cid and now - job.get("last_reload", 0) >= 4:  # throttle table reloads
+                job["last_reload"] = now
                 self.after(0, self.load_data)
 
         def task():
@@ -1388,39 +2221,94 @@ class AppUI(ctk.CTk):
             self._ticking = False
 
     def _render_progress(self):
+        """Progress panel next to Refresh — widgets are made once, then only their text/value changes."""
         box = getattr(self, "progress_box", None)
         if box is None or not box.winfo_exists():
             return
-        for w in box.winfo_children():
-            w.destroy()
+        w = self._progress_widgets
+        if w is None:
+            w = self._progress_widgets = {
+                "head": ctk.CTkLabel(box, text="", font=ctk.CTkFont(size=11, weight="bold")),
+                "bar": ctk.CTkProgressBar(box, width=240, height=10, progress_color=GREEN),
+                "counts": ctk.CTkLabel(box, text="", font=ctk.CTkFont(size=10), text_color="#1f2937"),
+                "line": ctk.CTkFrame(box, fg_color="transparent"),
+                "others": ctk.CTkFrame(box, fg_color="#eef2ff", corner_radius=6),
+                "shown": (), "bar_value": None,
+            }
+            w["now"] = ctk.CTkLabel(w["line"], text="", font=ctk.CTkFont(size=9), text_color=GRAY)
+            w["now"].pack(side="left")
+            # background jobs of other candidates — always visible, whichever candidate is on screen
+            w["others_lbl"] = ctk.CTkLabel(w["others"], text="", font=ctk.CTkFont(size=11, weight="bold"),
+                                           text_color=INDIGO, justify="left")
+            w["others_lbl"].pack(side="left", padx=6, pady=2)
+            ctk.CTkButton(w["others"], text="👁 View", width=50, height=18, font=ctk.CTkFont(size=10, weight="bold"),
+                          fg_color=INDIGO, hover_color="#6366f1",
+                          command=self._view_background_job).pack(side="left", padx=4)
+            ctk.CTkButton(w["line"], text="⏹ Stop", width=46, height=16, font=ctk.CTkFont(size=9, weight="bold"),
+                          fg_color="#fee2e2", hover_color="#fecaca", text_color="#991b1b",
+                          command=self._stop_current_job).pack(side="left", padx=6)
         job = self.jobs.get(self.cid)
         others = [(cid, j) for cid, j in self.jobs.items() if j["running"] and cid != self.cid]
+        shown = []
         if job:
             total, done = job["total"], job["done"]
             waiting = max(0, total - done - (1 if job["current"] else 0))
             head = (f"📤 {job['kind']} {min(done + (1 if job['current'] else 0), total)} of {total}"
                     if job["running"] else f"✅ Finished — {done} of {total} processed")
-            ctk.CTkLabel(box, text=head, font=ctk.CTkFont(size=11, weight="bold"),
-                         text_color=RED if job["running"] else "#047857").pack(anchor="w")
-            bar = ctk.CTkProgressBar(box, width=240, height=10, progress_color=GREEN)
-            bar.set(done / total if total else 0)
-            bar.pack(anchor="w", pady=2)
-            ctk.CTkLabel(box, text=f"✅ Sent {job['sent']}   ❌ Failed {job['failed']}   ⏳ Waiting {waiting}",
-                         font=ctk.CTkFont(size=10), text_color="#1f2937").pack(anchor="w")
+            self._set_text(w["head"], head, text_color=RED if job["running"] else "#047857")
+            value = done / total if total else 0
+            if value != w["bar_value"]:
+                w["bar"].set(value)
+                w["bar_value"] = value
+            speed = self._job_speed(job, waiting)
+            speed = f"\n⚡ {speed}" if speed else ""
+            self._set_text(w["counts"], f"✅ Sent {job['sent']}   ❌ Failed {job['failed']}   ⏳ Waiting {waiting}"
+                           + speed)
+            shown += ["head", "bar", "counts"]
             if job["running"]:
-                line = ctk.CTkFrame(box, fg_color="transparent")
-                line.pack(anchor="w", fill="x")
-                ctk.CTkLabel(line, text=f"Now: {job['current'] or 'waiting (delay)…'}"[:42],
-                             font=ctk.CTkFont(size=9), text_color=GRAY).pack(side="left")
-                ctk.CTkButton(line, text="⏹ Stop", width=46, height=16, font=ctk.CTkFont(size=9, weight="bold"),
-                              fg_color="#fee2e2", hover_color="#fecaca", text_color="#991b1b",
-                              command=lambda j=job: (j["stop"].set(), self._set_status(
-                                  f"Stopping after the current email for {j['name']}…", ORANGE))).pack(side="left",
-                                                                                                         padx=6)
+                self._set_text(w["now"], f"Now: {job['current'] or 'waiting (delay)…'}"[:42])
+                shown.append("line")
         if others:
-            ctk.CTkLabel(box, text="Also sending: " + ",  ".join(
-                f"{j['name']} {j['done']}/{j['total']}" for _cid, j in others),
-                         font=ctk.CTkFont(size=9, weight="bold"), text_color=INDIGO).pack(anchor="w")
+            lines = []
+            for _cid, j in others:
+                left = max(0, j["total"] - j["done"])
+                speed = self._job_speed(j, left)
+                lines.append(f"📤 In background: {j['name']} — {j['done']}/{j['total']}"
+                             + (f" · {speed}" if speed else ""))
+            self._set_text(w["others_lbl"], "\n".join(lines))
+            shown.append("others")
+        if tuple(shown) != w["shown"]:  # re-pack only when the set of visible rows changes
+            for key in ("head", "bar", "counts", "line", "others"):
+                w[key].pack_forget()
+            for key in shown:
+                w[key].pack(anchor="w", fill="x" if key == "line" else None, pady=2 if key == "bar" else 0)
+            w["shown"] = tuple(shown)
+
+    @staticmethod
+    def _job_speed(job, left) -> str:
+        stamps = job.get("stamps") or []
+        if len(stamps) < 2:
+            return ""
+        per = (stamps[-1] - stamps[0]) / (len(stamps) - 1)
+        if not job["running"]:
+            return f"{per:.1f} s per email"
+        return f"{per:.1f} s per email · about {max(1, round(per * left / 60))} min left"
+
+    def _view_background_job(self):
+        """Jump to the (first) other candidate that is sending in the background."""
+        cid = next((c for c, j in self.jobs.items() if j["running"] and c != self.cid), None)
+        if cid is None or not cs.get_candidate(cid):
+            return
+        self.cid = cid
+        cs.set_active_candidate(cid)
+        self._build_filters()
+        self.load_data()
+
+    def _stop_current_job(self):
+        j = self.jobs.get(self.cid)
+        if j and j["running"]:
+            j["stop"].set()
+            self._set_status(f"Stopping after the current email for {j['name']}…", ORANGE)
 
     def _show_send_summary(self, summary, name="", cid=None):
         if cid is None or cid == self.cid:
@@ -1689,6 +2577,157 @@ class AppUI(ctk.CTk):
         children = h_tree.get_children()
         if children:
             h_tree.selection_set(children[0])
+
+    # ── SHARE JOBS WITH OTHER CANDIDATES ──
+    @staticmethod
+    def jobs_as_paste_text(rows) -> str:
+        """The original job posts in the paste-box format, so they can be pasted for another candidate."""
+        parts = []
+        for r in rows:
+            post = "\n".join(l for l in (r.get("jd") or "").splitlines() if not SEPARATOR_RE.match(l)).strip()
+            if not post:  # no stored post — rebuild a minimal one from the row
+                post = "\n".join(f"{k}: {r[f]}" for k, f in (("Role", "job_title"), ("Company", "company"),
+                                 ("Location", "location"), ("Experience", "experience")) if r.get(f))
+            email = (r.get("email") or "").strip()
+            if email and email.lower() not in post.lower():  # e-mail typed in by hand after the paste
+                post += f"\nEmail: {email}"
+            if post and post not in parts:  # one post can hold several roles — share it once
+                parts.append(post)
+        return "\n\n".join(f"========== JOB {n} ==========\n{p}" for n, p in enumerate(parts, 1)) + "\n"
+
+    def _on_tree_right_click(self, event):
+        iid = self.tree.identify_row(event.y)
+        if iid and iid not in self.tree.selection():
+            self.tree.selection_set(iid)
+        n = len(self.tree.selection())
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label=f"📋 Copy {n} selected job post(s)", state="normal" if n else "disabled",
+                         command=lambda: self._copy_jobs(self._share_rows("selected")))
+        menu.add_command(label="📤 Share jobs with another candidate…", command=self.open_share_jobs)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _share_rows(self, scope):
+        if self.cid is None:
+            return []
+        rows = get_all_recruiters(self.cid)
+        if scope == "selected":
+            wanted = {int(i) for i in self.tree.selection()}
+            rows = [r for r in rows if r["id"] in wanted]
+        elif scope == "with_email":
+            rows = [r for r in rows if "@" in (r.get("email") or "")]
+        return sorted(rows, key=lambda r: r["id"])
+
+    def _copy_jobs(self, rows, parent=None):
+        if not rows:
+            messagebox.showwarning("Copy jobs", "No jobs to copy.", parent=parent or self)
+            return
+        self.clipboard_clear()
+        self.clipboard_append(self.jobs_as_paste_text(rows))
+        self._set_status(f"📋 Copied {len(rows)} job post(s) — select another candidate → 📋 Paste → Ctrl+V", GREEN)
+        messagebox.showinfo("Copied", f"Copied {len(rows)} job post(s).\n\nSwitch to the other candidate, open "
+                                      "📋 Paste LinkedIn posts and press Ctrl+V.", parent=parent or self)
+
+    def open_share_jobs(self):
+        if not self._require_candidate():
+            return
+        me = self.cid
+        n_sel = len(self.tree.selection())
+        counts = {s: len(self._share_rows(s)) for s in ("selected", "with_email", "all")}
+        top = self._top("📤 Share Jobs with Other Candidates", "560x430")
+        ctk.CTkLabel(top, text="📤 Share these job posts with other candidates",
+                     font=ctk.CTkFont(size=15, weight="bold"), text_color=INDIGO).pack(anchor="w", padx=18, pady=(14, 2))
+        ctk.CTkLabel(top, text="The original LinkedIn posts are shared — the other candidate gets their own template "
+                               "match, email draft and resume.  Jobs they already have are skipped.",
+                     font=ctk.CTkFont(size=11), text_color="#4b5563", wraplength=520, justify="left"
+                     ).pack(anchor="w", padx=18)
+
+        scope = tk.StringVar(value="selected" if n_sel else "with_email")
+        box = ctk.CTkFrame(top, fg_color="#f9fafb")
+        box.pack(fill="x", padx=18, pady=10)
+        for key, label in (("selected", f"Selected rows ({counts['selected']})"),
+                           ("with_email", f"All jobs with a recruiter email ({counts['with_email']})"),
+                           ("all", f"All jobs ({counts['all']})")):
+            ctk.CTkRadioButton(box, text=label, variable=scope, value=key,
+                               state="normal" if counts[key] else "disabled").pack(anchor="w", padx=12, pady=4)
+
+        row1 = ctk.CTkFrame(top, fg_color="transparent")
+        row1.pack(fill="x", padx=18, pady=4)
+        ctk.CTkButton(row1, text="📋 Copy as Text", width=150, height=34, fg_color="#059669", hover_color=GREEN,
+                      command=lambda: self._copy_jobs(self._share_rows(scope.get()), top)).pack(side="left")
+
+        def save():
+            rows = self._share_rows(scope.get())
+            if not rows:
+                return
+            path = filedialog.asksaveasfilename(parent=top, defaultextension=".txt", filetypes=[("Text", "*.txt")],
+                                                initialfile=f"jobs_{len(rows)}.txt")
+            if path:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(self.jobs_as_paste_text(rows))
+                messagebox.showinfo("Saved", f"Saved {len(rows)} job post(s) to:\n{path}", parent=top)
+        ctk.CTkButton(row1, text="💾 Save as .txt", width=150, height=34, fg_color="#e5e7eb", hover_color="#d1d5db",
+                      text_color="#1f2937", command=save).pack(side="left", padx=10)
+
+        ctk.CTkLabel(top, text="Or add them straight to another candidate (drafted automatically):",
+                     font=ctk.CTkFont(size=12, weight="bold"), text_color="#1f2937").pack(anchor="w", padx=18,
+                                                                                         pady=(16, 4))
+        others = [c for c in cs.list_candidates() if c["id"] != me]
+        labels = {f"#{c['id']}  {c['name'] or 'Unnamed'}": c["id"] for c in others}
+        row2 = ctk.CTkFrame(top, fg_color="transparent")
+        row2.pack(fill="x", padx=18)
+        target = tk.StringVar(value=next(iter(labels), "— no other candidate —"))
+        ctk.CTkOptionMenu(row2, variable=target, values=list(labels) or ["— no other candidate —"],
+                          width=250).pack(side="left")
+        add_btn = ctk.CTkButton(row2, text="➡ Add & Draft", width=150, height=32, fg_color=INDIGO,
+                                hover_color="#4338ca", state="normal" if labels else "disabled")
+        add_btn.pack(side="left", padx=10)
+        note = ctk.CTkLabel(top, text="", font=ctk.CTkFont(size=11), text_color=GRAY, wraplength=520, justify="left")
+        note.pack(anchor="w", padx=18, pady=8)
+
+        def add():
+            rows = self._share_rows(scope.get())
+            tid = labels.get(target.get())
+            if not rows or tid is None:
+                return
+            tctx = pipeline.load_context(tid)
+            name = (tctx.candidate.get("name") if tctx else "") or f"#{tid}"
+            if not tctx or not tctx.templates or not tctx.profile:
+                messagebox.showwarning("Not set up", f"{name} needs templates and a resume first "
+                                                     "(👤 Candidate Setup / 🧩 Template Library).", parent=top)
+                return
+            text = self.jobs_as_paste_text(rows)
+            add_btn.configure(state="disabled", text="⏳ Drafting…")
+            note.configure(text=f"Adding {len(rows)} job(s) to {name} in the background — you can close this window.")
+            self._set_status(f"⏳ Adding {len(rows)} shared job(s) to {name}…", BLUE)
+
+            def task():
+                try:
+                    res = pipeline.ingest_bulk_text(text, tctx, self.settings.get("openai_api_key", ""),
+                                                    bool(self.settings.get("use_openai_drafting")))
+                    msg = (f"{name}: {res['parsed']} job(s) shared — {res['new']} new, "
+                           f"{res['parsed'] - res['new']} already in their list.")
+                    err = None
+                except Exception as e:  # noqa: BLE001
+                    logging.exception("share jobs failed")
+                    msg, err = "", str(e)[:300]
+
+                def done():
+                    if err:
+                        self._set_status("Ready")
+                        messagebox.showerror("Share failed", f"Could not add jobs to {name}:\n{err}")
+                    else:
+                        self._set_status(f"✅ {msg}", GREEN)
+                        if self.cid == tid:
+                            self.load_data()
+                        messagebox.showinfo("Jobs shared", msg + f"\n\nSelect {name} → Apply Filters → review → send.")
+                    if add_btn.winfo_exists():
+                        add_btn.configure(state="normal", text="➡ Add & Draft")
+                self.after(0, done)
+            threading.Thread(target=task, daemon=True).start()
+        add_btn.configure(command=add)
 
     # ── PREVIEW / EDIT ──
     def _on_double_click(self, event):

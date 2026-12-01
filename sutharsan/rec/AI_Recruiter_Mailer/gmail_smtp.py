@@ -20,6 +20,7 @@ from email.mime.text import MIMEText
 from email.mime.base import MIMEBase
 from email import encoders
 import mimetypes
+from email.utils import formatdate
 
 logger = logging.getLogger(__name__)
 
@@ -52,14 +53,20 @@ def build_email(
     attachment_paths: list[str] = None,
     cc: str = "",
     bcc: str = "",
+    headers: dict = None,
 ) -> MIMEMultipart:
-    """Build a MIME email with attachments."""
+    """Build a MIME email with attachments.  headers: extra headers such as Message-ID, or
+    In-Reply-To / References so a follow-up lands in the same Gmail thread."""
     msg = MIMEMultipart("mixed")
     msg["From"] = sender
     msg["To"] = to
     msg["Subject"] = subject
+    msg["Date"] = formatdate(localtime=True)
     if cc:
         msg["Cc"] = cc
+    for k, v in (headers or {}).items():
+        if v:
+            msg[k] = v
 
     # Body
     body_part = MIMEText(body, body_type, "utf-8")
@@ -106,13 +113,14 @@ def send_email(
     attachment_paths: list[str] = None,
     cc: str = "",
     bcc: str = "",
+    headers: dict = None,
 ) -> tuple[bool, str]:
     """
     Send an email via Gmail SMTP.
     Returns (success, message_or_error).
     """
     try:
-        msg = build_email(sender_email, to, subject, body, body_type, attachment_paths, cc, bcc)
+        msg = build_email(sender_email, to, subject, body, body_type, attachment_paths, cc, bcc, headers)
 
         recipients = [to]
         if cc:
@@ -143,3 +151,63 @@ def send_email(
         error = str(e)[:200]
         logger.error(f"Send failed to {to}: {error}")
         return False, error
+
+
+class SmtpSession:
+    """One logged-in Gmail connection reused for a whole batch.
+
+    send_email() opens a new connection, TLS handshake and login for every email (2-4 s each);
+    a session pays that once and reconnects automatically if Gmail drops the connection.
+    Same call signature as send_email, so it is a drop-in sender_fn."""
+    RECONNECT_EVERY = 50  # fresh login every N emails, to stay well inside Gmail's per-connection limits
+
+    def __init__(self):
+        self.server = None
+        self.login_as = None
+        self.sent_on_connection = 0
+
+    def _connect(self, sender_email, app_password):
+        self.close()
+        server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=30)
+        server.ehlo()
+        server.starttls()
+        server.ehlo()
+        server.login(sender_email, app_password)
+        self.server, self.login_as, self.sent_on_connection = server, sender_email, 0
+
+    def send(self, sender_email, app_password, to, subject, body, body_type="html", attachment_paths=None,
+             cc="", bcc="", headers=None):
+        try:
+            msg = build_email(sender_email, to, subject, body, body_type, attachment_paths, cc, bcc, headers)
+            recipients = [to] + [a.strip() for a in f"{cc},{bcc}".split(",") if a.strip()]
+            if (self.server is None or self.login_as != sender_email
+                    or self.sent_on_connection >= self.RECONNECT_EVERY):
+                self._connect(sender_email, app_password)
+            try:
+                self.server.sendmail(sender_email, recipients, msg.as_string())
+            except (smtplib.SMTPServerDisconnected, ConnectionError, OSError):
+                self._connect(sender_email, app_password)  # connection went stale — retry once
+                self.server.sendmail(sender_email, recipients, msg.as_string())
+            self.sent_on_connection += 1
+            logger.info(f"Email sent to {to}")
+            return True, "Sent successfully"
+        except smtplib.SMTPAuthenticationError:
+            self.close()
+            logger.error("SMTP Auth failed. Check App Password.")
+            return False, "SMTP Auth failed. Check App Password."
+        except smtplib.SMTPRecipientsRefused:
+            logger.error(f"Recipient refused: {to}")
+            return False, f"Recipient refused: {to}"
+        except Exception as e:
+            self.close()
+            error = str(e)[:200]
+            logger.error(f"Send failed to {to}: {error}")
+            return False, error
+
+    def close(self):
+        if self.server is not None:
+            try:
+                self.server.quit()
+            except Exception:
+                pass
+        self.server = None

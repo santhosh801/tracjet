@@ -48,6 +48,19 @@ RECRUITER_COLUMNS = {
     "sent_at": "TEXT",
     "sent_from": "TEXT",
     "attachment_name": "TEXT",
+    "eval_key": "TEXT",  # fingerprint of the inputs behind filter/quality status (skips unchanged rows)
+    # ── sent & follow-up tracker ──
+    "message_id": "TEXT",            # Message-ID of the sent email (threads the reminder)
+    "reply_status": "TEXT",          # '' | replied | bounced | stop
+    "replied_at": "TEXT",
+    "reply_checked_at": "TEXT",
+    "reminder_status": "TEXT",       # '' | scheduled | sent | not_needed
+    "reminder_due_at": "TEXT",
+    "reminder_sent_at": "TEXT",
+    "reminder_message_id": "TEXT",
+    "reminder_body": "TEXT",         # edited reminder draft (else the sector's follow-up message)
+    "followup_closed": "INTEGER DEFAULT 0",
+    "alert_snooze_until": "TEXT",
 }
 
 LOG_COLUMNS = {
@@ -58,16 +71,61 @@ LOG_COLUMNS = {
 # Each template slot can carry its own resume (attached + used for facts when that template is chosen).
 TEMPLATE_RESUME_COLUMNS = {
     "resume_path": "TEXT", "resume_original_name": "TEXT", "resume_text": "TEXT", "profile_json": "TEXT",
-    "resume_analyzed_at": "TEXT",
+    "resume_analyzed_at": "TEXT", "followup_body": "TEXT",
+    "sector_mapping": "TEXT",  # company mode: extra words that map a lead's sector to this template
 }
 
 UPDATABLE = set(RECRUITER_COLUMNS) - {"id", "created_at"}
 
 
 def get_db():
-    conn = sqlite3.connect(DB_FILE, timeout=15)
+    # 60 s: several candidates send in parallel while the screen refreshes — wait for the lock, don't fail
+    conn = sqlite3.connect(DB_FILE, timeout=60)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+MAX_ANALYSIS_LINE = 400  # a post pasted as one giant line must not be copied into every analysis field
+
+
+def shrink_analysis(analysis):
+    """Cap the text kept in a stored jd_analysis (lists of requirement lines, etc.)."""
+    def cut(v):
+        if isinstance(v, str):
+            return v[:MAX_ANALYSIS_LINE]
+        if isinstance(v, list):
+            return [cut(x) for x in v]
+        if isinstance(v, dict):
+            return {k: cut(x) for k, x in v.items()}
+        return v
+    return cut(analysis)
+
+
+def _compact_analysis(conn):
+    """One-time clean-up of oversized jd_analysis rows, then give the space back to the disk."""
+    big = conn.execute("SELECT id, jd_analysis FROM recruiters WHERE length(jd_analysis) > 50000").fetchall()
+    if not big:
+        return
+    import shutil
+    try:
+        conn.commit()
+        bak = DB_FILE + ".bak-before-compact"
+        import os
+        if not os.path.exists(bak):
+            shutil.copy2(DB_FILE, bak)
+    except Exception:
+        return  # no backup, no clean-up
+    for r in big:
+        try:
+            data = json.loads(r["jd_analysis"])
+        except Exception:
+            data = {}
+        conn.execute("UPDATE recruiters SET jd_analysis=? WHERE id=?", (json.dumps(shrink_analysis(data)), r["id"]))
+    conn.commit()
+    try:
+        conn.execute("VACUUM")
+    except sqlite3.OperationalError:
+        pass  # another copy of the app has the file open — shrink next time
 
 
 def _create_recruiters_sql(name="recruiters"):
@@ -102,10 +160,15 @@ def _migrate_recruiters(conn):
     conn.execute("UPDATE recruiters SET dedupe_key = lower(email) WHERE dedupe_key IS NULL AND email IS NOT NULL")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_recruiters_candidate_dedupe "
                  "ON recruiters(candidate_id, dedupe_key)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_recruiters_candidate_status ON recruiters(candidate_id, status)")
 
 
 def init_db():
     conn = get_db()
+    try:  # WAL: reading the table no longer blocks a send from writing (persists in the file)
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.OperationalError:
+        pass
     c = conn.cursor()
     _migrate_recruiters(conn)
     c.execute('''
@@ -124,6 +187,7 @@ def init_db():
     for col, col_type in LOG_COLUMNS.items():
         if col not in log_cols:
             conn.execute(f"ALTER TABLE logs ADD COLUMN {col} {col_type}")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_logs_date_status ON logs(date, status)")
     c.execute('''
         CREATE TABLE IF NOT EXISTS candidates (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -148,11 +212,17 @@ def init_db():
             UNIQUE(candidate_id, slot)
         )
     ''')
+    cand_cols = [r["name"] for r in conn.execute("PRAGMA table_info(candidates)").fetchall()]
+    if "kind" not in cand_cols:  # 'candidate' (job applications) or 'company' (business proposals)
+        conn.execute("ALTER TABLE candidates ADD COLUMN kind TEXT DEFAULT 'candidate'")
     tpl_cols = [r["name"] for r in conn.execute("PRAGMA table_info(templates)").fetchall()]
     for col, col_type in TEMPLATE_RESUME_COLUMNS.items():
         if col not in tpl_cols:
             conn.execute(f"ALTER TABLE templates ADD COLUMN {col} {col_type}")
+    c.execute("""CREATE TABLE IF NOT EXISTS do_not_email (
+        email TEXT PRIMARY KEY, reason TEXT, added_at TEXT)""")
     conn.commit()
+    _compact_analysis(conn)
     conn.close()
 
 
@@ -321,9 +391,10 @@ def log_event(recipient, company, subject, status, error_message="", candidate_i
     conn.close()
 
 
-def recently_emailed(candidate_id, days: int = 30) -> dict:
-    """{lower(recipient): last sent date} for emails this candidate sent in the last `days` days."""
-    since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+def recently_emailed(candidate_id, days: int = 1) -> dict:
+    """{lower(recipient): last sent date} for emails this candidate sent in the last `days` calendar days,
+    today included (days=1 → only today, so the same recruiter can get another role tomorrow)."""
+    since = (datetime.now() - timedelta(days=max(1, days) - 1)).strftime("%Y-%m-%d")
     conn = get_db()
     rows = conn.execute("SELECT lower(trim(recipient)) AS r, MAX(date) AS d FROM logs WHERE status='Sent' "
                         "AND candidate_id=? AND date>=? GROUP BY lower(trim(recipient))", (candidate_id, since)).fetchall()
@@ -362,18 +433,13 @@ def get_logs():
 def get_report(candidate_id=None):
     conn = get_db()
     where, args = ("WHERE candidate_id=?", (candidate_id,)) if candidate_id is not None else ("", ())
-    and_ = "AND" if where else "WHERE"
 
-    def count(cond=""):
-        return conn.execute(f"SELECT COUNT(*) FROM recruiters {where} {(and_ + ' ' + cond) if cond else ''}",
-                            args).fetchone()[0]
-
-    total = count()
-    sent = count("status='Sent'")
-    failed = count("status='Failed'")
-    generated = count("status='Generated'")
-    pending = count("status='Pending'")
-    sending = count("status='Sending'")
+    by_status = dict(conn.execute(f"SELECT status, COUNT(*) FROM recruiters {where} GROUP BY status",
+                                  args).fetchall())  # one indexed pass instead of six table scans
+    total = sum(by_status.values())
+    sent, failed = by_status.get("Sent", 0), by_status.get("Failed", 0)
+    generated, pending = by_status.get("Generated", 0), by_status.get("Pending", 0)
+    sending = by_status.get("Sending", 0)
 
     from datetime import timedelta
     now = datetime.now()

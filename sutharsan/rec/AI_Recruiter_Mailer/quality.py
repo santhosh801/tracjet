@@ -8,6 +8,7 @@ Each issue has a severity:
 import json
 import os
 import re
+from functools import lru_cache
 
 import knowledge as kb
 from jd_analyzer import split_poster_header
@@ -21,6 +22,17 @@ LOW_CANDIDATE_MATCH = 25
 # job-type words in a template subject ("Part-Time / Contract") are style, not leaked facts
 EMPLOYMENT_WORDS = {"part", "time", "full", "contract", "freelance", "remote", "hybrid", "flexible", "onsite",
                     "permanent", "temporary", "internship", "availability", "immediate", "joiner"}
+
+
+@lru_cache(maxsize=1)
+def _skill_names_lower() -> frozenset:
+    return frozenset(s.lower() for s in kb.all_skill_vocab())
+
+
+@lru_cache(maxsize=64)
+def _compact_lower(text: str) -> str:
+    """Resume facts without whitespace, lower-cased (cached — the same resume backs many emails)."""
+    return re.sub(r"\s", "", text).lower()
 
 
 def issue(code: str, message: str, severity: str = "soft") -> dict:
@@ -47,6 +59,14 @@ def _content_region(body: str) -> str:
     return "\n".join(out)
 
 
+def _template_mode_issues(issues: list, template_score, candidate_match_pct) -> list:
+    if template_score is not None and template_score < POOR_MATCH_THRESHOLD:
+        issues.append(issue("template_poor", f"Poor template match ({template_score}%). Review the chosen template."))
+    if candidate_match_pct is not None and candidate_match_pct < LOW_CANDIDATE_MATCH:
+        issues.append(issue("low_candidate_match", f"Low candidate–JD match ({candidate_match_pct}%)."))
+    return issues
+
+
 def check_email_content(record: dict, candidate: dict, profile: dict, resume_text: str, template: dict | None,
                         highlights: list | None, uses_bullets: bool, template_score: int | None = None,
                         candidate_match_pct: int | None = None) -> list[dict]:
@@ -69,10 +89,13 @@ def check_email_content(record: dict, candidate: dict, profile: dict, resume_tex
     if PLACEHOLDER_RE.search(full) or UNRESOLVED_RE.search(full):
         m = PLACEHOLDER_RE.search(full) or UNRESOLVED_RE.search(full)
         issues.append(issue("placeholder", f"Unresolved placeholder: “{m.group(0)}”.", "hard"))
+    # the email is the user's own Template Library text — its wording is not fact-checked against the resume
+    own_template = record.get("generation_mode") == "template"
+    company_sender = candidate.get("kind") == "company"  # business proposal, not a job application
 
     # CTC / availability
     expected_line = ctc_line(candidate)
-    if expected_line not in body:
+    if expected_line not in body and not own_template:
         issues.append(issue("ctc_line", f"CTC/availability line must read: “{expected_line}”.", "hard"))
     current = (candidate.get("current_ctc") or "").strip()
     if not candidate.get("include_current_ctc"):
@@ -81,12 +104,12 @@ def check_email_content(record: dict, candidate: dict, profile: dict, resume_tex
 
     # Signature / candidate details
     name = (candidate.get("name") or "").strip()
-    if name and name not in body:
+    if name and name not in body and not own_template:
         issues.append(issue("signature", "Candidate name missing from the signature."))
     phone = (candidate.get("phone") or "").strip()
-    if phone and _digits(phone) not in _digits(body):
+    if phone and _digits(phone) not in _digits(body) and not own_template:
         issues.append(issue("signature", "Candidate phone number missing from the signature."))
-    for m in re.finditer(r"\+?\d[\d\s\-()]{8,16}\d", full):
+    for m in ([] if company_sender else re.finditer(r"\+?\d[\d\s\-()]{8,16}\d", full)):
         d = _digits(m.group(0))
         if len(d) >= 10 and d != _digits(phone) and not d.endswith(_digits(phone) or "x"):
             issues.append(issue("phone_invented", f"Unknown phone number in email: {m.group(0)}", "hard"))
@@ -94,7 +117,9 @@ def check_email_content(record: dict, candidate: dict, profile: dict, resume_tex
 
     # Job / recruiter / company
     content = _content_region(body)
-    if not title:
+    if own_template:
+        pass
+    elif not title:
         issues.append(issue("title_missing", "Job title could not be detected from the post."))
     elif title.lower() not in full.lower():
         issues.append(issue("title_missing", f"Job title “{title}” is not mentioned in the subject or body."))
@@ -109,11 +134,13 @@ def check_email_content(record: dict, candidate: dict, profile: dict, resume_tex
     # the job title must come from the post, not from the recruiter's own headline/designation
     stored_title = ((analysis or {}).get("job_title") or "").strip()
     edited_by_user = bool(stored_title) and title.lower() != stored_title.lower()
-    if title and record.get("jd") and not edited_by_user:
+    if title and record.get("jd") and not edited_by_user and not company_sender:
         _, designation, post_body = split_poster_header(record["jd"])
         if designation and title.lower() in designation.lower() and title.lower() not in post_body.lower():
             issues.append(issue("title_from_designation", f"Job title “{title}” is the recruiter's own designation, "
                                 "not the advertised role — correct the Job Title.", "hard"))
+    if own_template:  # title/company/greeting wording is the user's own template text
+        return _template_mode_issues(issues, template_score, candidate_match_pct)
     if company and not guessed and company.lower() not in full.lower():
         issues.append(issue("company_missing", f"Company “{company}” is not mentioned."))
     first_line = next((l for l in body.split("\n") if l.strip()), "")
@@ -134,7 +161,8 @@ def check_email_content(record: dict, candidate: dict, profile: dict, resume_tex
         issues.append(issue("invented_skill", "Skills not supported by the resume: " + ", ".join(invented[:6])))
     nums = re.findall(r"\d+(?:\.\d+)?\s*%|[₹$]\s?\d[\d,.]*\s*(?:lpa|lakhs?|crores?|k|m)?|\d+(?:\.\d+)?\s*(?:lpa|lakhs?|"
                       r"crores?|x\b)", claim_text, re.I)
-    unsupported = [n for n in nums if re.sub(r"\s", "", n).lower() not in re.sub(r"\s", "", facts).lower()]
+    compact_facts = _compact_lower(facts)
+    unsupported = [n for n in nums if re.sub(r"\s", "", n).lower() not in compact_facts]
     if unsupported:
         issues.append(issue("invented_number", "Figures not found in the resume: " + ", ".join(unsupported[:5])))
     exp_claims = re.findall(r"(\d+(?:\.\d+)?)\s*\+?\s*(?:years?|yrs?)", claim_text, re.I)
@@ -171,14 +199,17 @@ def check_email_content(record: dict, candidate: dict, profile: dict, resume_tex
         known = (facts + "\n" + (record.get("jd") or "") + "\n" + title + " " + company + " " +
                  " ".join(str(candidate.get(k) or "") for k in ("name", "availability", "expected_ctc",
                                                                 "extra_signature")))
+        known_low = known.lower()
+        skill_names = _skill_names_lower()
         for n in ex_names:
             words = n.lower().split()
             if all(w in kb.GENERIC_CAPS or w in kb.STOPWORDS or w in kb.ROLE_WORDS or w in EMPLOYMENT_WORDS
                    for w in words):
                 continue
-            if any(n.lower() == s.lower() for s in kb.all_skill_vocab()):
+            if n.lower() in skill_names:
                 continue
-            if n.lower() not in known.lower() and re.search(r"\b" + re.escape(n) + r"\b", full):
+            # the subject is the template's own subject by design — only the body can leak
+            if n.lower() not in known_low and re.search(r"\b" + re.escape(n) + r"\b", body):
                 issues.append(issue("example_leak", f"Text from the example draft leaked into this email: “{n}”."))
                 break
     return issues
@@ -188,11 +219,14 @@ def candidate_issues(candidate: dict, readiness: dict, resume_path: str | None =
     """Candidate-level blockers (applied to every email).  resume_path: the resume this email attaches."""
     out = []
     path = (candidate.get("resume_path") if resume_path is None else resume_path) or ""
+    company = candidate.get("kind") == "company"
     if not path or not os.path.exists(path):
-        out.append(issue("resume_missing", "Candidate resume file is missing.", "hard"))
+        out.append(issue("resume_missing", "Brochure file is missing." if company else
+                         "Candidate resume file is missing.", "hard"))
     if not readiness.get("gmail_connected"):
         out.append(issue("gmail", "Candidate Gmail is not connected / verified.", "hard"))
     if not readiness.get("ready"):
-        out.append(issue("candidate_not_ready", "Candidate not ready: " + "; ".join(readiness.get("missing", [])),
+        out.append(issue("candidate_not_ready", ("Company" if company else "Candidate") + " not ready: " +
+                         "; ".join(readiness.get("missing", [])),
                          "hard"))
     return out

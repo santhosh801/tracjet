@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import sqlite3
+from datetime import datetime, timedelta
 import sys
 import tempfile
 import unittest
@@ -24,6 +25,7 @@ sys.path.insert(0, HERE)
 import candidate_store as cs  # noqa: E402
 import database as db  # noqa: E402
 import gmail_smtp  # noqa: E402
+import followups  # noqa: E402
 import pipeline  # noqa: E402
 import settings as settings_mod  # noqa: E402
 from email_composer import CLOSING_SENTENCE, HIGHLIGHT_COUNT, ctc_line  # noqa: E402
@@ -103,9 +105,9 @@ class FakeSender:
         self.calls = []
         self.fail_for = set(fail_for)
 
-    def __call__(self, sender, pw, to, subject, body, body_type, attachments):
+    def __call__(self, sender, pw, to, subject, body, body_type, attachments, headers=None):
         self.calls.append({"sender": sender, "pw": pw, "to": to, "subject": subject, "body": body,
-                           "attachments": list(attachments)})
+                           "attachments": list(attachments), "headers": dict(headers or {})})
         if to in self.fail_for:
             return False, "boom"
         return True, "Sent successfully"
@@ -356,7 +358,6 @@ class Test11to12CTC(TracjetTestCase):
         r = db.get_all_recruiters(cid)[0]
         self.assertNotIn("Current CTC", r["generated_body"])
         self.assertNotIn("7.5 LPA", r["generated_body"] + r["generated_subject"])
-        self.assertIn("Expected CTC: Negotiable | Availability: Immediate Joiner", r["generated_body"])
         # a manual edit that leaks the current CTC is a hard block
         db.update_record(r["id"], generated_body=r["generated_body"] + "\nCurrent CTC: 7.5 LPA")
         ev = pipeline.evaluate_record(db.get_recruiter(r["id"]), pipeline.load_context(cid), FilterConfig())
@@ -366,10 +367,8 @@ class Test11to12CTC(TracjetTestCase):
     def test_12_current_ctc_shown_when_enabled(self):
         cid = self.make_candidate(current_ctc="7.5 LPA", include_current_ctc=True, expected_ctc="10 LPA",
                                   availability="15 days notice")
-        self.ingest(cid, JD_BD)
-        body = db.get_all_recruiters(cid)[0]["generated_body"]
-        self.assertIn("Current CTC: 7.5 LPA | Expected CTC: 10 LPA | Availability: 15 days notice", body)
-        self.assertEqual(body.count("Current CTC"), 1)
+        self.assertEqual(ctc_line(cs.get_candidate(cid)),
+                         "Current CTC: 7.5 LPA | Expected CTC: 10 LPA | Availability: 15 days notice")
 
     def test_defaults(self):
         cid = cs.create_candidate("X")
@@ -456,21 +455,23 @@ class Test17NoInventedSkills(TracjetTestCase):
         issues = pipeline.evaluate_record(r, pipeline.load_context(cid), FilterConfig())["issues"]
         self.assertFalse([i for i in issues if i["code"] in ("invented_skill", "invented_number")])
 
-    def test_example_draft_facts_are_not_copied(self):
-        # The BD example says "5 years of Python experience" and names "Globex Corp"
+    def test_template_body_is_used_exactly(self):
+        # the email is the Template Library text as written — nothing from the resume/profile
         cid = self.make_candidate()
         self.ingest(cid, JD_BD)
-        body = db.get_all_recruiters(cid)[0]["generated_body"]
-        self.assertNotIn("Python", body)
-        self.assertNotIn("Globex", body)
-        self.assertNotIn("5 years", body)
-        self.assertIn("4.9+ years", body)
+        r = db.get_all_recruiters(cid)[0]
+        body = r["generated_body"]
+        self.assertEqual(r["generation_mode"], "template")
+        self.assertIn("I have 5 years of Python experience.", body)
+        self.assertNotIn("4.9+ years", body)
+        self.assertEqual(r["generated_subject"],
+                         "Application for Business Development Manager | 5 Years Experience | Immediate Joiner")
 
     def test_quality_flags_invented_skill_and_number(self):
         cid = self.make_candidate()
         self.ingest(cid, JD_BD)
         r = db.get_all_recruiters(cid)[0]
-        db.update_record(r["id"], generated_body=r["generated_body"].replace(
+        db.update_record(r["id"], generation_mode="local", generated_body=r["generated_body"].replace(
             "Kind Regards", "I also know Kubernetes and grew revenue by 300%.\n\nKind Regards"))
         codes = {i["code"] for i in pipeline.evaluate_record(db.get_recruiter(r["id"]), pipeline.load_context(cid),
                                                               FilterConfig())["issues"]}
@@ -594,18 +595,14 @@ class TestEmailContent(TracjetTestCase):
         bd, tl = self.record_for(cid, "Business Development"), self.record_for(cid, "Team Lead")
         for r in (bd, tl):
             body = r["generated_body"]
-            hl = json.loads(r["highlights"])
-            self.assertEqual(len(hl), HIGHLIGHT_COUNT)
-            self.assertIn(CLOSING_SENTENCE, body)
-            self.assertIn("Kind Regards,\nAsha Raman\n+91 90000 11111", body)
+            self.assertIn("Kind Regards,\nAsha Raman\n+91 90000 11111", body)  # [Your Name] / [Phone] filled
             self.assertNotRegex(body, r"\[[^\]]+\]")
             ev = pipeline.evaluate_record(r, pipeline.load_context(cid), FilterConfig())
             self.assertEqual(ev["quality_status"], "Ready", ev["issues"])
-        self.assertTrue(bd["generated_body"].startswith("Dear Neha Kapoor,"))
+        self.assertTrue(bd["generated_body"].startswith("Dear Neha Kapoor,"))  # [Recruiter Name] filled
         self.assertTrue(tl["generated_body"].startswith("Dear Arjun Mehta,"))
-        self.assertIn("Orbit EdTech", bd["generated_body"])
-        self.assertNotEqual({h["text"] for h in json.loads(bd["highlights"])},
-                            {h["text"] for h in json.loads(tl["highlights"])}, "highlights must follow the JD")
+        self.assertIn("Snapshot of my experience".lower(), bd["generated_body"].lower())
+        self.assertIn("Leadership highlights:", tl["generated_body"])
         self.assertIn("Business Development Manager", bd["generated_subject"])
 
     def test_hiring_team_when_no_recruiter_name(self):
@@ -618,8 +615,341 @@ class TestEmailContent(TracjetTestCase):
         cs.update_candidate(cid, {"phone": ""})
         self.ingest(cid, job_post(8))
         body = db.get_all_recruiters(cid)[0]["generated_body"]
-        self.assertIn("Kind Regards,\nAsha Raman\n\nExpected CTC", body)
+        self.assertTrue(body.endswith("Kind Regards,\nAsha Raman"), body[-60:])
         self.assertFalse(cs.readiness(cs.get_candidate(cid))["ready"])
+
+
+# ── Company (business proposal) senders ──────────────────────────────────
+SECTOR_TEMPLATES = [
+    ("Restaurants", "restaurant, hotel, cafe", "Proposal for [Company] | Restaurant Solutions",
+     "Dear [Recruiter Name],\n\nWe help restaurants like [Company] run smoother.\n\nRegards,\nNovaWorks"),
+    ("Manufacturing & Textile", "manufacturing, textile", "Proposal for [Company] | Factory Solutions",
+     "Dear [Recruiter Name],\n\nWe help manufacturers like [Company] cut downtime.\n\nRegards,\nNovaWorks"),
+    ("Non-IT Companies", "non-it", "Proposal for [Company]",
+     "Dear [Recruiter Name],\n\nWe help [Company] go digital.\n\nRegards,\nNovaWorks"),
+]
+COMPANY_PASTE = """========== JOB 1 ==========
+Spice Garden Foods — family dining chain across the city with catering services.
+Company: Spice Garden Foods
+restaurant   hello@spicegarden.test
+========== JOB 2 ==========
+Loomcraft Mills — cotton yarn and fabric production since 1990, exporting worldwide.
+Company: Loomcraft Mills
+textile  contact@loomcraft.test
+========== JOB 3 ==========
+Brightpath Logistics — warehousing and transport services for retail partners.
+Company: Brightpath Logistics
+non it  info@brightpath.test
+========== JOB 4 ==========
+Unknown Traders — wholesale distribution of household goods and hardware.
+Company: Unknown Traders
+sales@unknowntraders.test
+"""
+
+
+class TestCompanyProposals(TracjetTestCase):
+    def make_company(self, templates=SECTOR_TEMPLATES):
+        cid = cs.create_candidate("New Company", kind="company")
+        cs.update_candidate(cid, {"name": "NovaWorks", "gmail_address": "novaworks.test@gmail.com"},
+                            app_password=APP_PW)
+        brochure = os.path.join(self.tmp, "NovaWorks_Brochure.pdf")
+        with open(brochure, "wb") as f:
+            f.write(b"%PDF-1.4 brochure")
+        cs.store_resume(cid, brochure, analyze=False)
+        for slot, (name, words, subj, body) in enumerate(templates, 1):
+            cs.save_template(cid, slot, name, words, subj, body)
+        ok, _ = cs.connect_and_test_gmail(cid, tester=lambda a, p: (True, "ok"))
+        self.assertTrue(ok)
+        return cid
+
+    def test_company_has_3_slots_and_is_ready_with_one_template(self):
+        cid = self.make_company(SECTOR_TEMPLATES[:1])
+        self.assertEqual(len(cs.get_templates(cid)), cs.COMPANY_TEMPLATE_SLOTS)
+        self.assertTrue(cs.readiness(cs.get_candidate(cid))["ready"])
+
+    def test_sector_written_next_to_email_picks_template(self):
+        cid = self.make_company()
+        pipeline.ingest_bulk_text(COMPANY_PASTE, pipeline.load_context(cid))
+        by_mail = {r["email"]: r for r in db.get_all_recruiters(cid)}
+        self.assertEqual(by_mail["hello@spicegarden.test"]["template_name"], "Restaurants")
+        self.assertEqual(by_mail["contact@loomcraft.test"]["template_name"], "Manufacturing & Textile")
+        self.assertEqual(by_mail["info@brightpath.test"]["template_name"], "Non-IT Companies")
+        r = by_mail["hello@spicegarden.test"]
+        self.assertEqual(r["generated_subject"], "Proposal for Spice Garden Foods | Restaurant Solutions")
+        self.assertTrue(r["generated_body"].startswith("Dear Sir/Madam,\n\nWe help restaurants like Spice Garden"))
+        # no sector written → not drafted, the user picks the template
+        self.assertEqual(by_mail["sales@unknowntraders.test"]["status"], "Pending")
+        self.assertFalse(by_mail["sales@unknowntraders.test"]["generated_body"])
+
+    def test_single_template_is_always_used(self):
+        cid = self.make_company(SECTOR_TEMPLATES[2:])
+        pipeline.ingest_bulk_text(COMPANY_PASTE, pipeline.load_context(cid))
+        self.assertEqual({r["template_name"] for r in db.get_all_recruiters(cid)}, {"Non-IT Companies"})
+
+    def test_drafts_send_with_brochure(self):
+        cid = self.make_company()
+        pipeline.ingest_bulk_text(COMPANY_PASTE, pipeline.load_context(cid))
+        sender = FakeSender()
+        send_eligible(cid, FilterConfig(), sender_fn=sender, delay=0)
+        self.assertEqual(sorted(c["to"] for c in sender.calls),
+                         ["contact@loomcraft.test", "hello@spicegarden.test", "info@brightpath.test"])
+        brochure = cs.get_candidate(cid)["resume_path"]
+        for c in sender.calls:
+            self.assertEqual(c["attachments"], [brochure])
+            self.assertEqual(c["sender"], "novaworks.test@gmail.com")
+
+    def test_sector_proposal_is_attached_instead_of_brochure(self):
+        cid = self.make_company()
+        proposal = os.path.join(self.tmp, "Restaurant_Proposal.pdf")
+        with open(proposal, "wb") as f:
+            f.write(b"%PDF-1.4 proposal")
+        cs.store_template_resume(cid, 1, proposal, analyze=False)
+        pipeline.ingest_bulk_text(COMPANY_PASTE, pipeline.load_context(cid))
+        sender = FakeSender()
+        send_eligible(cid, FilterConfig(), sender_fn=sender, delay=0)
+        sent = {c["to"]: [os.path.basename(p) for p in c["attachments"]] for c in sender.calls}
+        self.assertEqual(sent["hello@spicegarden.test"], ["Restaurant_Proposal.pdf"])
+        self.assertEqual(sent["contact@loomcraft.test"], ["NovaWorks_Brochure.pdf"])
+
+
+class TestFollowUps(TestCompanyProposals):
+    """Sent & Follow-up tracker: reply check, one reminder in the same thread, alerts."""
+
+    def sent_company(self):
+        cid = self.make_company()
+        for slot in (1, 2, 3):
+            t = cs.get_templates(cid)[slot - 1]
+            cs.save_template(cid, slot, t["name"], t["role_category"], t["example_subject"], t["example_body"],
+                             "Dear [Recruiter Name],\nJust following up on our proposal for [Company].")
+        pipeline.ingest_bulk_text(COMPANY_PASTE, pipeline.load_context(cid))
+        sender = FakeSender()
+        send_eligible(cid, FilterConfig(), sender_fn=sender, delay=0)
+        rows = {r["email"]: r for r in followups.sent_rows(cid)}
+        return cid, rows, sender
+
+    def age(self, rid, **delta):
+        sent = (datetime.now() - timedelta(**delta)).strftime(followups.FMT)
+        db.update_record(rid, sent_at=sent)
+
+    def test_message_id_saved_and_sent(self):
+        cid, rows, sender = self.sent_company()
+        self.assertEqual(len(rows), 3)
+        for c in sender.calls:
+            mid = c["headers"]["Message-ID"]
+            self.assertEqual(rows[c["to"]]["message_id"], mid)
+
+    def test_check_replies_reply_bounce_stop(self):
+        cid, rows, _ = self.sent_company()
+        spice, loom, bright = rows["hello@spicegarden.test"], rows["contact@loomcraft.test"], \
+            rows["info@brightpath.test"]
+        now = datetime.now() + timedelta(minutes=1)
+        inbox = [
+            {"from": "owner@spicegarden.test", "subject": "Re: proposal", "refs": set(), "date": now,
+             "text": "Sounds good, call me."},  # same domain → replied
+            {"from": "mailer-daemon@googlemail.com", "subject": "Delivery Status Notification (Failure)",
+             "refs": set(), "date": now, "text": "Address not found: contact@loomcraft.test"},
+            {"from": "someone@gmail.com", "subject": "Re: x", "refs": {bright["message_id"].lower()},
+             "date": now, "text": "STOP\n\nOn Mon, NovaWorks wrote:\n> We help"},  # same thread, STOP
+        ]
+        s = followups.check_replies(cid, fetch=lambda a, p, since: inbox)
+        self.assertEqual((s["checked"], s["replied"], s["bounced"], s["stop"], s["no_reply"]), (3, 1, 1, 1, 0))
+        self.assertEqual(db.get_recruiter(spice["id"])["reply_status"], "replied")
+        self.assertEqual(set(cs.do_not_email_list()), {"contact@loomcraft.test", "info@brightpath.test"})
+        self.assertEqual(followups.tab_counts(cid)["Replied"], 3)
+
+    def test_one_reminder_in_same_thread_then_closed(self):
+        cid, rows, _ = self.sent_company()
+        r = rows["hello@spicegarden.test"]
+        self.age(r["id"], days=3, minutes=1)
+        self.assertEqual(followups.tab_of(db.get_recruiter(r["id"])), "Day 3+")
+        self.assertEqual([x["id"] for x in followups.needs_action(cid)], [r["id"]])
+        self.assertEqual(followups.schedule_reminders(cid, [r["id"]]), (1, 0))
+        self.assertEqual([x["id"] for x in followups.due_reminders(cid)], [r["id"]])
+        sender = FakeSender()
+        s = followups.send_reminders(cid, [r["id"]], sender_fn=sender, fetch=lambda a, p, since: [],
+                                     sleep=lambda s: None)
+        self.assertEqual(s["sent"], 1, s)
+        call = sender.calls[0]
+        self.assertEqual(call["subject"], "Re: Proposal for Spice Garden Foods | Restaurant Solutions")
+        self.assertEqual(call["headers"]["In-Reply-To"], r["message_id"])
+        self.assertEqual(call["headers"]["References"], r["message_id"])
+        self.assertEqual(call["body"], "Dear Sir/Madam,\nJust following up on our proposal for Spice Garden Foods.")
+        self.assertEqual(call["attachments"], [])
+        # never a second reminder
+        self.assertEqual(followups.schedule_reminders(cid, [r["id"]]), (0, 1))
+        s2 = followups.send_reminders(cid, [r["id"]], sender_fn=sender, fetch=lambda a, p, since: [],
+                                      sleep=lambda s: None)
+        self.assertEqual((s2["sent"], len(sender.calls)), (0, 1))
+        self.assertEqual(followups.tab_of(db.get_recruiter(r["id"])), "Reminder Sent")
+        db.update_record(r["id"], reminder_sent_at=(datetime.now() - timedelta(days=3, minutes=1))
+                         .strftime(followups.FMT))
+        self.assertEqual(followups.tab_of(db.get_recruiter(r["id"])), "Closed")
+
+    def test_reply_just_before_sending_cancels_reminder(self):
+        cid, rows, _ = self.sent_company()
+        r = rows["hello@spicegarden.test"]
+        self.age(r["id"], days=4)
+        followups.schedule_reminders(cid, [r["id"]])
+        inbox = [{"from": "hello@spicegarden.test", "subject": "Re", "refs": set(), "date": datetime.now(),
+                  "text": "Interested"}]
+        sender = FakeSender()
+        s = followups.send_reminders(cid, [r["id"]], sender_fn=sender, fetch=lambda a, p, since: inbox,
+                                     sleep=lambda s: None)
+        self.assertEqual((s["sent"], s["not_needed"], sender.calls), (0, 1, []))
+        self.assertEqual(db.get_recruiter(r["id"])["reminder_status"], "not_needed")
+
+    def test_imap_failure_never_sends(self):
+        cid, rows, _ = self.sent_company()
+        r = rows["hello@spicegarden.test"]
+        self.age(r["id"], days=4)
+        followups.schedule_reminders(cid, [r["id"]])
+
+        def broken(*a):
+            raise OSError("IMAP down")
+        sender = FakeSender()
+        s = followups.send_reminders(cid, [r["id"]], sender_fn=sender, fetch=broken, sleep=lambda s: None)
+        self.assertTrue(s["error"])
+        self.assertEqual(sender.calls, [])
+
+    def test_skip_snooze_and_states_survive_restart(self):
+        cid, rows, _ = self.sent_company()
+        a, b = rows["hello@spicegarden.test"], rows["contact@loomcraft.test"]
+        self.age(a["id"], days=5)
+        self.age(b["id"], days=5)
+        followups.close([a["id"]])
+        followups.snooze([b["id"]], datetime.now() + timedelta(days=1))
+        self.assertEqual(followups.needs_action(cid), [])
+        db.init_db()  # "restart": the schema migration runs again and keeps every state
+        self.assertEqual(followups.tab_of(db.get_recruiter(a["id"])), "Closed")
+        self.assertEqual(db.get_recruiter(b["id"])["alert_snooze_until"][:10],
+                         (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d"))
+
+    def test_do_not_email_blocks_new_drafts(self):
+        cid = self.make_company()
+        cs.add_do_not_email("hello@spicegarden.test", "Replied STOP")
+        pipeline.ingest_bulk_text(COMPANY_PASTE, pipeline.load_context(cid))
+        sender = FakeSender()
+        send_eligible(cid, FilterConfig(), sender_fn=sender, delay=0)
+        self.assertNotIn("hello@spicegarden.test", [c["to"] for c in sender.calls])
+
+    def test_placeholders_double_brace_and_sir_madam(self):
+        from email_composer import adapt_subject, fill_template_body
+        c = {"kind": "company", "name": "NovaWorks"}
+        self.assertEqual(adapt_subject("Proposal for {{Company}}", {"company": "Spice"}, {}, c, {}),
+                         "Proposal for Spice")
+        self.assertEqual(fill_template_body("Dear {{Name}}, for {{Company}}", {"company": "Spice"}, c),
+                         "Dear Sir/Madam, for Spice")
+
+    def test_default_followups_prefilled(self):
+        from followup_defaults import DEFAULT_FOLLOWUPS
+        self.assertEqual(sorted(DEFAULT_FOLLOWUPS), [1, 2, 3])
+        for text in DEFAULT_FOLLOWUPS.values():
+            self.assertIn("[Company]", text)
+            self.assertIn('reply "STOP"', text)
+
+
+# ── Company lead lists ───────────────────────────────────────────────────
+LEAD_TEMPLATES = [{"id": 1, "slot": 1, "name": "Restaurants / Food & Hospitality", "role_category": ""},
+                  {"id": 2, "slot": 2, "name": "Textile & Manufacturing", "role_category": ""},
+                  {"id": 3, "slot": 3, "name": "Non-IT Businesses", "role_category": ""}]
+LEAD_LIST = """THE TEST LIST - BATCH 9
+Format: Company Name - Email 1 / Email 2 - Sector
+
+===== 1. FOOD & HOSPITALITY (3) =====
+1. Hill View Resort, Yercaud - stay@hillview.test - Resort / Restaurant
+2. Amma Sweets & Bakes - ammabakes@gmail.com / orders@ammabakes.test - Bakery / Sweets
+3. Spice Oils (SO Mills) - info@spiceoils.test - Food Products
+
+===== 2. TEXTILE & MANUFACTURING (3) =====
+1. Loomcraft Clothing - cc@loomcraft.test - Textile / Garments
+2. Sago Works Pvt Ltd - mail@sagoworks.test - Mfg (Sago)
+3. Bright Fabrics - info@brightfabrics.test
+
+===== 3. NON-IT BUSINESSES (3) =====
+1. Rock Rebars - info@rockrebars.test - Engineering Services
+2. City Care Hospital - admin@citycare.test - Healthcare
+3. Quick Roadways - care@quickroadways.test - Logistics
+
+TOTAL: 9 companies
+"""
+
+
+class TestLeadParser(unittest.TestCase):
+    def test_list_with_headers(self):
+        import lead_parser as lp
+        r = lp.parse_leads(LEAD_LIST, LEAD_TEMPLATES)
+        self.assertEqual(len(r["leads"]), 9)
+        self.assertEqual(r["summary"], {"Restaurants / Food & Hospitality": 3, "Textile & Manufacturing": 3,
+                                        "Non-IT Businesses": 3})
+        names = [l["company"] for l in r["leads"]]
+        self.assertIn("Hill View Resort, Yercaud", names)
+        self.assertIn("Amma Sweets & Bakes", names)
+        self.assertIn("Spice Oils (SO Mills)", names)
+        # "Bright Fabrics" has no sector text → the section header decides
+        bright = next(l for l in r["leads"] if l["company"] == "Bright Fabrics")
+        self.assertEqual((bright["template_name"], bright["matched_by"]), ("Textile & Manufacturing", "header"))
+        self.assertEqual(lp.summary_text(r), "9 leads: 3 Restaurants / Food & Hospitality, 3 Textile & "
+                                             "Manufacturing, 3 Non-IT Businesses, 0 Needs Review, "
+                                             "0 duplicates skipped")
+
+    def test_all_line_formats(self):
+        import lead_parser as lp
+        T = [{"id": 1, "slot": 1, "name": "Restaurants", "role_category": ""},
+             {"id": 2, "slot": 2, "name": "Textile", "role_category": ""},
+             {"id": 3, "slot": 3, "name": "Non-IT", "role_category": ""}]
+        for line in ["1. Rock Rebars - info@rockrebars.test - Engineering Services",
+                     "Rock Rebars – info@rockrebars.test – Non-IT", "Rock Rebars, info@rockrebars.test, Non-IT",
+                     "Rock Rebars | info@rockrebars.test | Non-IT", "Rock Rebars\tinfo@rockrebars.test\tNon-IT",
+                     "#3 Rock Rebars — info@rockrebars.test — non it"]:
+            lead = lp.parse_leads(line, T)["leads"][0]
+            self.assertEqual((lead["company"], lead["template_name"]), ("Rock Rebars", "Non-IT"), line)
+        lead = lp.parse_leads("info@kestrelsrebar.test - Non-IT", T)["leads"][0]
+        self.assertEqual((lead["company"], lead["company_source"]), ("Kestrels Rebar", "email_domain"))
+        self.assertEqual(lp.parse_leads("24 Seven Foods - a@b.test - Food", T)["leads"][0]["company"],
+                         "24 Seven Foods")
+        # no sector, nothing in the name → Needs Review, never a guess
+        self.assertEqual(lp.parse_leads("Loom Works - x@lw.test", T)["leads"][0]["template_name"],
+                         lp.NEEDS_REVIEW)
+
+    def test_multiple_emails_and_duplicates(self):
+        import lead_parser as lp
+        line = "Amma Bakes - a@amma.test / b@amma.test, c@amma.test; d@amma.test - Bakery"
+        self.assertEqual(len(lp.parse_leads(line, LEAD_TEMPLATES)["leads"]), 1)
+        every = lp.parse_leads(line, LEAD_TEMPLATES, first_email_only=False)["leads"]
+        self.assertEqual([l["email"] for l in every], ["a@amma.test", "b@amma.test", "c@amma.test", "d@amma.test"])
+        self.assertEqual({l["company"] for l in every}, {"Amma Bakes"})
+        r = lp.parse_leads("A - a@x.test - Bakery\nA - a@x.test - Bakery\nB - b@x.test - Bakery\n"
+                           "C - c@x.test - Bakery", LEAD_TEMPLATES, known_emails=["b@x.test"],
+                           blocked=["c@x.test"])
+        self.assertEqual((len(r["leads"]), r["duplicates"], r["blocked"]), (1, 2, 1))
+
+    def test_sector_mapping_adds_words(self):
+        import lead_parser as lp
+        T = [dict(LEAD_TEMPLATES[2], sector_mapping="dental")]
+        self.assertEqual(lp.parse_leads("Smile - s@smile.test - Dental Clinic", T)["leads"][0]["template_name"],
+                         "Non-IT Businesses")
+
+
+class TestAddLeads(TestCompanyProposals):
+    def test_add_leads_drafts_with_sir_madam_and_sends_nothing(self):
+        import lead_parser as lp
+        cid = self.make_company()
+        ctx = pipeline.load_context(cid)
+        res = lp.parse_leads("Hill View Resort, Yercaud - stay@hillview.test - Resort / Restaurant\n"
+                             "Loom Works - x@lw.test", ctx.templates)
+        out = pipeline.add_leads(ctx, res["leads"])
+        self.assertEqual(out["added"], 2)
+        recs = {r["email"]: r for r in db.get_all_recruiters(cid)}
+        hill = recs["stay@hillview.test"]
+        self.assertEqual((hill["company"], hill["recruiter_name"], hill["status"], hill["template_name"]),
+                         ("Hill View Resort, Yercaud", "Sir/Madam", "Generated", "Restaurants"))
+        self.assertTrue(hill["generated_body"].startswith("Dear Sir/Madam,"))
+        self.assertIn("Hill View Resort, Yercaud", hill["generated_subject"])
+        self.assertEqual(recs["x@lw.test"]["status"], "Pending")  # Needs Review — not drafted
+        # regenerate keeps the list's sector template
+        pipeline.regenerate(pipeline.load_context(cid))
+        self.assertEqual(db.get_recruiter(hill["id"])["template_name"], "Restaurants")
+        self.assertEqual([r for r in db.get_all_recruiters(cid) if r["status"] == "Sent"], [])
 
 
 # ── Migration ────────────────────────────────────────────────────────────
@@ -687,3 +1017,118 @@ class TestTemplateResumes(TracjetTestCase):
         self.assertTrue(cs.readiness(cs.get_candidate(cid))["ready"])
         cs.remove_template_resume(cid, 3)
         self.assertFalse(cs.readiness(cs.get_candidate(cid))["ready"])
+
+
+# ── Faster sending: one Gmail login per batch ────────────────────────────
+class TestSmtpSession(unittest.TestCase):
+    class FakeSMTP:
+        logins, sent, drop_next = 0, [], False
+
+        def __init__(self, *a, **k):
+            pass
+
+        def ehlo(self):
+            pass
+
+        def starttls(self):
+            pass
+
+        def login(self, user, pw):
+            type(self).logins += 1
+
+        def sendmail(self, frm, to, msg):
+            if type(self).drop_next:
+                type(self).drop_next = False
+                raise gmail_smtp.smtplib.SMTPServerDisconnected("dropped")
+            type(self).sent.append(to[0])
+
+        def quit(self):
+            pass
+
+    def setUp(self):
+        F = self.FakeSMTP
+        F.logins, F.sent, F.drop_next = 0, [], False
+
+    def test_one_login_for_many_emails_and_reconnect(self):
+        with mock.patch.object(gmail_smtp.smtplib, "SMTP", self.FakeSMTP):
+            s = gmail_smtp.SmtpSession()
+            for i in range(5):
+                self.assertTrue(s.send("me@gmail.com", "pw", f"r{i}@x.test", "S", "B", "plain")[0])
+            self.assertEqual(self.FakeSMTP.logins, 1)
+            self.FakeSMTP.drop_next = True  # Gmail closes the idle connection
+            self.assertTrue(s.send("me@gmail.com", "pw", "r5@x.test", "S", "B", "plain")[0])
+            s.close()
+        self.assertEqual(self.FakeSMTP.logins, 2)
+        self.assertEqual(self.FakeSMTP.sent, [f"r{i}@x.test" for i in range(6)])
+
+
+# ── Paste for one candidate while another is sending ─────────────────────
+class TestParallelCandidates(TracjetTestCase):
+    def test_ingest_for_b_while_a_is_sending(self):
+        import threading
+        import time as _time
+        a = self.make_candidate()
+        b = self.make_candidate(resume_text=DEV_RESUME, name="Ravi Kumar", gmail="ravi.sender.test@gmail.com",
+                                phone="+91 98888 22222")
+        self.ingest(a, bulk([job_post(i) for i in range(1, 7)]))
+
+        class SlowSender(FakeSender):
+            def __call__(self, *args, **kw):
+                _time.sleep(0.2)
+                return super().__call__(*args, **kw)
+
+        sa = SlowSender()
+        result = {}
+        t = threading.Thread(target=lambda: result.update(send_eligible(a, FilterConfig(), sender_fn=sa, delay=0)))
+        t.start()
+        res_b = self.ingest(b, JD_FSD)  # pasted while A is still sending
+        t.join(60)
+        self.assertEqual(result["sent"], 6)
+        self.assertEqual(res_b["new"], 1)
+        self.assertTrue(all(r["candidate_id"] == b for r in db.get_all_recruiters(b)))
+        self.assertEqual(len(db.get_all_recruiters(a)), 6)  # nothing of B's paste landed on A
+        sb = FakeSender()
+        send_eligible(b, FilterConfig(), sender_fn=sb, delay=0)
+        self.assertEqual([c["sender"] for c in sb.calls], ["ravi.sender.test@gmail.com"])
+        self.assertTrue(all(c["sender"] == "asha.sender.test@gmail.com" for c in sa.calls))
+
+
+class TestResendGap(TracjetTestCase):
+    def test_same_recruiter_blocked_today_allowed_next_day(self):
+        conn = db.get_db()
+        today = datetime.now().strftime("%Y-%m-%d")
+        yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        conn.execute("INSERT INTO logs (date, time, recipient, status, candidate_id) VALUES (?, '10:00', "
+                     "'hr.today@example.com', 'Sent', 1)", (today,))
+        conn.execute("INSERT INTO logs (date, time, recipient, status, candidate_id) VALUES (?, '10:00', "
+                     "'hr.yesterday@example.com', 'Sent', 1)", (yesterday,))
+        conn.commit()
+        conn.close()
+        from pipeline import RESEND_GUARD_DAYS
+        emailed = db.recently_emailed(1, RESEND_GUARD_DAYS)
+        self.assertIn("hr.today@example.com", emailed)          # same day → blocked
+        self.assertNotIn("hr.yesterday@example.com", emailed)   # next day → a different role may go out
+
+
+class TestGmailDailyLimit(TracjetTestCase):
+    def test_stops_at_limit_keeps_rest_ready_and_pauses(self):
+        cid = self.make_candidate()
+        self.ingest(cid, bulk([job_post(i, "Bengaluru") for i in range(6)]))
+        pipeline.refresh_statuses(pipeline.load_context(cid), FilterConfig())
+
+        class LimitSender(FakeSender):
+            def __call__(self, *a, **kw):
+                super().__call__(*a, **kw)
+                if len(self.calls) > 2:
+                    return False, "(550, b'5.4.5 Daily user sending limit exceeded.')"
+                return True, "Sent successfully"
+        s = LimitSender()
+        summary = send_eligible(cid, FilterConfig(), sender_fn=s, delay=0)
+        self.assertEqual((summary["sent"], summary["failed"], len(s.calls)), (2, 0, 3))  # stopped at the 1st refusal
+        self.assertIn("limit", summary["error"].lower())
+        statuses = [r["status"] for r in db.get_all_recruiters(cid)]
+        self.assertEqual((statuses.count("Sent"), statuses.count("Failed"), statuses.count("Generated")), (2, 0, 4))
+        s2 = FakeSender()  # trying again within 24 h sends nothing
+        summary2 = send_eligible(cid, FilterConfig(), sender_fn=s2, delay=0)
+        self.assertEqual(s2.calls, [])
+        self.assertIn("paused", summary2["error"])

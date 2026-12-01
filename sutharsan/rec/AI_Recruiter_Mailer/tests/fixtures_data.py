@@ -118,7 +118,7 @@ Share CV: jobs@dataforge.test
 TEMPLATES = [
     {"slot": 1, "name": "Software Engineer", "role_category": "Software Engineering",
      "example_subject": "Application for Software Engineer | 3 Years Experience | Immediate Joiner",
-     "example_body": """Dear Hiring Team,
+     "example_body": """Dear [Recruiter Name],
 
 I am writing to express my interest in the Software Engineer role. I enjoy building reliable software.
 
@@ -132,7 +132,8 @@ Key highlights:
 Thank you for your time and consideration.
 
 Kind Regards,
-Someone"""},
+[Your Name]
+[Phone]"""},
     {"slot": 2, "name": "Full Stack Developer", "role_category": "Full Stack Engineering",
      "example_subject": "Full Stack Developer Application – React.js / Node.js – Immediate Joiner",
      "example_body": """Hi Hiring Team,
@@ -149,10 +150,11 @@ Highlights of my experience:
 I would be glad to connect at your convenience.
 
 Kind Regards,
-Someone"""},
+[Your Name]
+[Phone]"""},
     {"slot": 3, "name": "Business Development", "role_category": "Business Development / Sales",
      "example_subject": "Application for Business Development Manager | 5 Years Experience | Immediate Joiner",
-     "example_body": """Dear Hiring Team,
+     "example_body": """Dear [Recruiter Name],
 
 I am writing to express my interest in the Business Development Manager opportunity at Globex Corp. I have 5 years of Python experience.
 
@@ -166,10 +168,11 @@ Here is a quick snapshot of my experience:
 I believe I can add value to your sales team from day one.
 
 Kind Regards,
-Someone"""},
+[Your Name]
+[Phone]"""},
     {"slot": 4, "name": "Team Lead", "role_category": "Team Lead / Management",
      "example_subject": "Application for Team Lead role | Immediate Joiner",
-     "example_body": """Dear Hiring Team,
+     "example_body": """Dear [Recruiter Name],
 
 I am excited to apply for the Team Lead position.
 
@@ -183,7 +186,8 @@ Leadership highlights:
 Thank you for considering my application.
 
 Kind Regards,
-Someone"""},
+[Your Name]
+[Phone]"""},
     {"slot": 5, "name": "Customer Success", "role_category": "Customer Success / Account Management",
      "example_subject": "Customer Success Application | Immediate Joiner",
      "example_body": """Hello Hiring Team,
@@ -200,5 +204,6 @@ What I bring:
 Looking forward to hearing from you.
 
 Kind Regards,
-Someone"""},
+[Your Name]
+[Phone]"""},
 ]
