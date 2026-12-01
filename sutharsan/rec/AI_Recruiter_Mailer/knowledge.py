@@ -9,7 +9,7 @@ import re
 from functools import lru_cache
 
 APP_NAME = "Tracjet"
-APP_TAGLINE = "AI Recruiter Email Platform"
+APP_TAGLINE = ""
 
 # ── Skills ────────────────────────────────────────────────────────────────
 # canonical name -> aliases (matched case-insensitively on word boundaries)
@@ -302,6 +302,17 @@ def term_regex(term: str, case_sensitive: bool = False) -> re.Pattern:
     return re.compile(r"(?<![A-Za-z0-9])" + core + tail, flags)
 
 
+@lru_cache(maxsize=8192)
+def _anchor(term: str) -> str:
+    """Longest literal word of a term — it must occur in any text the term's regex matches."""
+    return max((term[:-1] if term.endswith("*") else term).lower().split() or [""], key=len)
+
+
+def maybe_has(term: str, low_text: str) -> bool:
+    """Cheap pre-check (low_text already lower-cased) so the regex only runs when the term can match."""
+    return _anchor(term) in low_text
+
+
 def count_term(term: str, text: str, case_sensitive: bool = False) -> int:
     return len(term_regex(term, case_sensitive).findall(text or ""))
 
@@ -313,8 +324,9 @@ def has_term(term: str, text: str, case_sensitive: bool = False) -> bool:
 def find_vocab(text: str, vocab: dict, case_sensitive: bool = False) -> list[str]:
     """Return canonical names from a vocab dict that occur in text (in vocab order)."""
     found = []
+    low = (text or "").lower()
     for canonical, aliases in vocab.items():
-        if any(has_term(a, text, case_sensitive) for a in aliases):
+        if any(maybe_has(a, low) and has_term(a, text, case_sensitive) for a in aliases):
             found.append(canonical)
     return found
 
@@ -347,12 +359,19 @@ def skill_supported(canonical: str, text: str) -> bool:
 
 def concept_vector(text: str) -> dict:
     """Concept -> hit count for a block of text."""
-    vec = {}
+    return dict(_concept_items(text or ""))
+
+
+@lru_cache(maxsize=512)
+def _concept_items(text: str) -> tuple:
+    # cached: the same template / resume text is scored against every job
+    low = text.lower()
+    vec = []
     for name, (_family, keywords) in CONCEPTS.items():
-        hits = sum(count_term(k, text) for k in keywords)
+        hits = sum(count_term(k, text) for k in keywords if maybe_has(k, low))
         if hits:
-            vec[name] = hits
-    return vec
+            vec.append((name, hits))
+    return tuple(vec)
 
 
 def family_vector(text: str) -> dict:
@@ -388,8 +407,9 @@ def token_vector(text: str) -> dict:
 @lru_cache(maxsize=1024)
 def _detect_cities_cached(text: str) -> tuple:
     hits = []
+    low = text.lower()
     for canonical, aliases in CITIES.items():
-        positions = [m.start() for a in aliases for m in term_regex(a).finditer(text)]
+        positions = [m.start() for a in aliases if maybe_has(a, low) for m in term_regex(a).finditer(text)]
         if positions:
             hits.append((min(positions), canonical))
     return tuple(c for _, c in sorted(hits))
@@ -403,8 +423,11 @@ def detect_cities(text: str) -> list[str]:
 @lru_cache(maxsize=512)
 def skills_in(text: str) -> frozenset:
     """Every canonical skill (any category) whose alias appears in text — cached per text."""
-    found = {k for k, aliases in all_skill_vocab().items() if any(has_term(a, text) for a in aliases)}
-    found |= {k for k, aliases in TECH_SKILLS_CASED.items() if any(has_term(a, text, True) for a in aliases)}
+    low = text.lower()
+    found = {k for k, aliases in all_skill_vocab().items()
+             if any(maybe_has(a, low) and has_term(a, text) for a in aliases)}
+    found |= {k for k, aliases in TECH_SKILLS_CASED.items()
+              if any(maybe_has(a, low) and has_term(a, text, True) for a in aliases)}
     return frozenset(found)
 
 

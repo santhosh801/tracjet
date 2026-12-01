@@ -5,7 +5,9 @@ Candidate-based processing pipeline:
   → candidate↔JD match → 5 JD-specific highlights → personalised email
   → filters + quality check → Ready / Needs Review / Filtered Out
 """
+import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass, field
 
@@ -35,6 +37,10 @@ class CandidateContext:
     @property
     def id(self):
         return self.candidate["id"]
+
+    @property
+    def is_company(self):
+        return cs.is_company(self.candidate)
 
     def template_by_id(self, tid):
         return next((t for t in self.templates if t.get("id") == tid), None)
@@ -106,7 +112,7 @@ def name_matches_email(name: str, email: str) -> bool:
 
 
 def record_from_analysis(a: dict, cid) -> dict:
-    analysis = {k: v for k, v in a.items() if k != "text"}
+    analysis = db.shrink_analysis({k: v for k, v in a.items() if k != "text"})
     return {
         "candidate_id": cid, "recruiter_name": a.get("recruiter_name", ""), "company": a.get("company", ""),
         "email": a.get("email", ""), "job_title": a.get("job_title", ""), "location": a.get("location", ""),
@@ -136,9 +142,71 @@ def jd_for_record(record: dict) -> dict:
     return jd
 
 
+def _sector_tags(t: dict) -> list[str]:
+    """A sector template is chosen by its name or any of the words in its "Sector words" (role category) box."""
+    raw = [t.get("name") or ""] + re.split(r"[,/|;\n]", t.get("role_category") or "")
+    return [w.strip() for w in raw if len(w.strip()) >= 2]
+
+
+def _tag_pattern(tag: str):
+    # "Restaurants" also matches "restaurant", "Non-IT" also matches "non it" / "nonit"
+    words = [re.escape(w) for w in re.split(r"[\s\-_&]+", tag.lower().rstrip("s")) if w]
+    return re.compile(r"(?<![a-z0-9])" + r"[\s\-_&]*".join(words) + r"s?(?![a-z0-9])", re.I)
+
+
+def pick_sector_template(text: str, email: str, templates: list[dict]) -> dict | None:
+    """The sector the user wrote next to the email decides the template — no keyword matching on the post.
+    The tag closest to the email wins; with a single template configured it is always used."""
+    if len(templates) == 1:
+        return templates[0]
+    text = text or ""
+    at = text.lower().find((email or "").lower()) if email else -1
+    lo, hi = 0, len(text)
+    if at >= 0:  # only look between the neighbouring emails — never borrow another company's sector
+        for m in re.finditer(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", text):
+            if m.end() <= at:
+                lo = m.end()
+            elif m.start() > at:
+                hi = m.start()
+                break
+    best, best_dist = None, None
+    for t in templates:
+        for tag in _sector_tags(t):
+            for m in _tag_pattern(tag).finditer(text, lo, hi):
+                dist = abs(m.start() - at) if at >= 0 else m.start()
+                if best_dist is None or dist < best_dist:
+                    best, best_dist = t, dist
+    return best
+
+
+def generate_for_company(jd: dict, ctx: CandidateContext, template_id=None) -> dict:
+    """Business-proposal drafting: the chosen sector template, filled in — no candidate/JD matching."""
+    template = ctx.template_by_id(template_id) if template_id else None
+    manual = template is not None
+    template = template or pick_sector_template(jd.get("text") or "", jd.get("email") or "", ctx.templates)
+    fields = {"template_scores": [], "match_percentage": None, "matched_skills": "", "missing_skills": "",
+              "candidate_match": None}
+    if template is None:
+        fields.update(template_name="", template_match_score=0, status="Pending",
+                      template_reason="No sector written next to the email — write the sector "
+                                      "(e.g. restaurant) near the email, or pick the template in the preview.")
+        return fields
+    comp = compose_email(ctx.candidate, {}, jd, template)
+    reason = f"Manually selected “{template['name']}”." if manual else         f"Sector “{template['name']}” written next to the email."
+    fields.update(
+        generated_subject=comp["subject"], generated_body=comp["body"], status="Generated",
+        template_id=template["id"], template_name=template["name"], category=template["name"],
+        template_match_score=None, template_reason=reason, recommendation=reason, highlights=[],
+        uses_bullets=1 if comp["uses_bullets"] else 0, generation_mode=comp["mode"], review_approved=0,
+    )
+    return fields
+
+
 def generate_for_job(jd: dict, ctx: CandidateContext, api_key: str = "", use_openai: bool = False,
                      template_id=None) -> dict:
     """Template selection + candidate matching + email generation for one job → DB fields."""
+    if ctx.is_company:
+        return generate_for_company(jd, ctx, template_id)
     ranked = rank_templates(jd, ctx.templates, ctx.profile)
     fields = {"template_scores": [{k: r[k] for k in ("template_id", "slot", "name", "score", "parts")}
                                   for r in ranked]}
@@ -183,12 +251,48 @@ def ingest_bulk_text(raw_text: str, ctx: CandidateContext, api_key: str = "", us
         if cancelled():
             break
         if not is_new:
-            continue  # same job pasted again — keep the existing record and any edits
+            old = db.get_recruiter(rid) if rid else None
+            if not old or old.get("status") != "Pending" or old.get("generated_body"):
+                continue  # same job pasted again — keep the existing record and any edits
+            # an earlier paste stopped before drafting this one (app closed / cancelled) — draft it now
         if progress:
             progress(0.3 + 0.55 * (i + 1) / len(ids), f"⚡ Matching & drafting {i + 1}/{len(ids)}…")
         updates.append((rid, generate_for_job(job, ctx, api_key, use_openai)))
     db.update_records_bulk(updates)
     return {"parsed": len(jobs), "new": len(new_ids), "ids": ids, "new_ids": new_ids}
+
+
+SIR_MADAM = "Sir/Madam"  # company mode: no contact name
+
+
+def add_leads(ctx: CandidateContext, leads: list[dict]) -> dict:
+    """Company mode: save the previewed lead-list rows and draft each one (nothing is sent)."""
+    recs = []
+    for lead in leads:
+        analysis = {"company": lead["company"], "company_source": lead.get("company_source") or "list",
+                    "sector_text": lead.get("sector_text") or ""}
+        recs.append({"candidate_id": ctx.id, "recruiter_name": SIR_MADAM, "company": lead["company"],
+                     "email": lead["email"], "job_title": "", "location": "", "experience": "",
+                     "skills_required": "", "jd": lead.get("line") or "", "location_cities": [],
+                     "jd_analysis": analysis, "status": "Pending"})
+    ids, flags = db.insert_recruiters_bulk(recs, return_new_flags=True)
+    updates = []
+    for rid, is_new, lead in zip(ids, flags, leads):
+        if not is_new:
+            continue
+        tpl = lead.get("template")
+        if tpl is None:
+            updates.append((rid, {"template_name": "", "status": "Pending", "template_reason":
+                                  "Needs Review — the sector did not match a template; pick one in the preview."}))
+            continue
+        jd = {"company": lead["company"], "company_source": "list", "recruiter_name": "",
+              "email": lead["email"], "job_title": "", "text": lead.get("line") or "", "cities": []}
+        fields = generate_for_company(jd, ctx, tpl["id"])
+        fields["template_reason"] = fields["recommendation"] = \
+            f"Sector “{lead.get('sector_text') or '—'}” → {tpl['name']}."
+        updates.append((rid, fields))
+    db.update_records_bulk(updates)
+    return {"added": sum(flags), "ids": ids}
 
 
 def regenerate(ctx: CandidateContext, record_ids=None, api_key: str = "", use_openai: bool = False,
@@ -200,13 +304,15 @@ def regenerate(ctx: CandidateContext, record_ids=None, api_key: str = "", use_op
             continue
         if r["status"] in ("Sent", "Sending"):
             continue
-        db.update_record(r["id"], **generate_for_job(jd_for_record(r), ctx, api_key, use_openai, template_id))
+        # a company lead keeps the sector template it was given (from the list or chosen by hand)
+        tid = template_id or (r.get("template_id") if ctx.is_company else None)
+        db.update_record(r["id"], **generate_for_job(jd_for_record(r), ctx, api_key, use_openai, tid))
         count += 1
     return count
 
 
 # ── Evaluation (filters + quality + candidate readiness) ─────────────────
-RESEND_GUARD_DAYS = 30
+RESEND_GUARD_DAYS = 1  # same recruiter e-mail, a different role: allowed again from the next day
 
 
 def evaluate_record(record: dict, ctx: CandidateContext | None, cfg: FilterConfig,
@@ -240,8 +346,12 @@ def evaluate_record(record: dict, ctx: CandidateContext | None, cfg: FilterConfi
             last = emailed.get((record.get("email") or "").strip().lower())
             if last:
                 issues.append({"code": "already_emailed", "severity": "hard",
-                               "message": f"Already emailed this address on {last} — not sending twice "
-                                          f"within {RESEND_GUARD_DAYS} days."})
+                               "message": f"Already emailed this address on {last} — a different role to the same "
+                                          f"recruiter can go out from the next day."})
+            blocked = cs.do_not_email_list().get((record.get("email") or "").strip().lower())
+            if blocked:
+                issues.append({"code": "do_not_email", "severity": "hard",
+                               "message": f"On the do-not-email list ({blocked})."})
     hard = [i for i in issues if i["severity"] == "hard"]
     if not issues:
         quality = READY
@@ -258,18 +368,42 @@ def evaluate_record(record: dict, ctx: CandidateContext | None, cfg: FilterConfi
             "issues": issues, "eligible": eligible, "blocking": blocking}
 
 
-def refresh_statuses(ctx: CandidateContext | None, cfg: FilterConfig, persist: bool = True) -> dict:
+_DERIVED = {"filter_status", "quality_status", "quality_issues", "eval_key"}  # written by refresh_statuses
+
+
+def _digest(*parts) -> str:
+    return hashlib.sha1(json.dumps(parts, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def refresh_statuses(ctx: CandidateContext | None, cfg: FilterConfig, persist: bool = True,
+                     rows_out: list | None = None) -> dict:
+    """rows_out: if given, receives every record with its fresh statuses (saves a second DB read)."""
     """Recompute filter + quality status for every record of the candidate and return the counters."""
     counts = {"total": 0, "location_eligible": 0, "experience_eligible": 0, "ready": 0, "filtered": 0,
-              "needs_review": 0, "sent": 0, "failed": 0}
+              "needs_review": 0, "sent": 0, "failed": 0, "ready_ids": []}
     if ctx is None:
         return counts
     updates = []
     from filters import experience_matches, location_matches
     auto_approve = bool(load_settings().get("auto_approve_soft_review"))
     emailed = db.recently_emailed(ctx.id, RESEND_GUARD_DAYS)
+    # rows whose content, candidate, templates and filters are unchanged reuse their last result
+    files = [os.path.exists(ctx.candidate.get("resume_path") or "")] + \
+        [os.path.exists(t.get("resume_path") or "") for t in ctx.templates]
+    base = _digest(ctx.candidate, ctx.templates, ctx.readiness, cfg.__dict__, auto_approve, files,
+                   cs.do_not_email_list())
     for r in db.get_all_recruiters(ctx.id):
-        ev = evaluate_record(r, ctx, cfg, auto_approve, emailed)
+        key = _digest(base, {k: v for k, v in r.items() if k not in _DERIVED},
+                      emailed.get((r.get("email") or "").strip().lower()))
+        if key == r.get("eval_key") and r.get("quality_status"):
+            ev = {"filter_status": r["filter_status"], "quality_status": r["quality_status"],
+                  "issues": _loads(r.get("quality_issues"), []),
+                  "eligible": (r["filter_status"] == ELIGIBLE and r["quality_status"] in (READY, READY_APPROVED)
+                               and r["status"] in SENDABLE_STATUSES)}
+        else:
+            ev = evaluate_record(r, ctx, cfg, auto_approve, emailed)
+        if rows_out is not None:
+            rows_out.append({**r, "filter_status": ev["filter_status"], "quality_status": ev["quality_status"]})
         counts["total"] += 1
         counts["location_eligible"] += location_matches(r, cfg)[0]
         counts["experience_eligible"] += experience_matches(r, cfg)[0]
@@ -281,10 +415,12 @@ def refresh_statuses(ctx: CandidateContext | None, cfg: FilterConfig, persist: b
             counts["filtered"] += 1
         elif ev["eligible"]:
             counts["ready"] += 1
+            counts["ready_ids"].append(r["id"])
         elif r["status"] not in ("Sent", "Sending") and ev["quality_status"] == NEEDS_REVIEW:
             counts["needs_review"] += 1
-        updates.append((r["id"], {"filter_status": ev["filter_status"], "quality_status": ev["quality_status"],
-                                  "quality_issues": ev["issues"]}))
+        if key != r.get("eval_key"):  # only write rows that were re-checked
+            updates.append((r["id"], {"filter_status": ev["filter_status"], "quality_status": ev["quality_status"],
+                                      "quality_issues": ev["issues"], "eval_key": key}))
     if persist:
         db.update_records_bulk(updates)
     return counts

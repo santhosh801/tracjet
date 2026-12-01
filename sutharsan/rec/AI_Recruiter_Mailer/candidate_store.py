@@ -18,6 +18,7 @@ from database import get_db
 from settings import load_settings, save_settings
 
 TEMPLATE_SLOTS = 5
+COMPANY_TEMPLATE_SLOTS = 3  # a company sends business proposals with up to 3 sector templates
 FILES_DIR = "candidate_files"
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
 
@@ -37,7 +38,7 @@ def gmail_fingerprint(address: str, app_password: str) -> str:
 # ── Candidate CRUD ───────────────────────────────────────────────────────
 def list_candidates() -> list[dict]:
     conn = get_db()
-    rows = conn.execute("SELECT id, name, gmail_address FROM candidates ORDER BY id").fetchall()
+    rows = conn.execute("SELECT id, name, gmail_address, kind FROM candidates ORDER BY id").fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
@@ -56,12 +57,23 @@ def get_candidate(cid) -> dict | None:
     return c
 
 
-def create_candidate(name: str = "New Candidate") -> int:
+def is_company(c: dict | None) -> bool:
+    return bool(c) and c.get("kind") == "company"
+
+
+def slot_count(cid) -> int:
     conn = get_db()
-    cur = conn.execute("INSERT INTO candidates (name, expected_ctc, availability, updated_at) VALUES (?, ?, ?, ?)",
-                       (name, "Negotiable", "Immediate Joiner", _now()))
+    row = conn.execute("SELECT kind FROM candidates WHERE id=?", (cid,)).fetchone()
+    conn.close()
+    return COMPANY_TEMPLATE_SLOTS if row and row["kind"] == "company" else TEMPLATE_SLOTS
+
+
+def create_candidate(name: str = "New Candidate", kind: str = "candidate") -> int:
+    conn = get_db()
+    cur = conn.execute("INSERT INTO candidates (name, expected_ctc, availability, kind, updated_at) "
+                       "VALUES (?, ?, ?, ?, ?)", (name, "Negotiable", "Immediate Joiner", kind, _now()))
     cid = cur.lastrowid
-    for slot in range(1, TEMPLATE_SLOTS + 1):
+    for slot in range(1, (COMPANY_TEMPLATE_SLOTS if kind == "company" else TEMPLATE_SLOTS) + 1):
         conn.execute("INSERT OR IGNORE INTO templates (candidate_id, slot, name, role_category, example_subject, "
                      "example_body, updated_at) VALUES (?, ?, '', '', '', '', ?)", (cid, slot, _now()))
     conn.commit()
@@ -104,6 +116,22 @@ def delete_candidate(cid: int):
     if settings.get("active_candidate_id") == cid:
         settings["active_candidate_id"] = None
         save_settings(settings)
+
+
+# ── Do-not-email list (bounces and "STOP" replies) ───────────────────────
+def add_do_not_email(email: str, reason: str):
+    conn = get_db()
+    conn.execute("INSERT OR REPLACE INTO do_not_email (email, reason, added_at) VALUES (?, ?, ?)",
+                 ((email or "").strip().lower(), reason, _now()))
+    conn.commit()
+    conn.close()
+
+
+def do_not_email_list() -> dict:
+    conn = get_db()
+    rows = conn.execute("SELECT email, reason FROM do_not_email").fetchall()
+    conn.close()
+    return {r["email"]: r["reason"] for r in rows}
 
 
 def get_app_password(cid: int) -> str:
@@ -221,7 +249,7 @@ def get_templates(cid) -> list[dict]:
     conn.close()
     have = {r["slot"]: dict(r) for r in rows}
     out = [have.get(s, {"id": None, "candidate_id": cid, "slot": s, "name": "", "role_category": "",
-                        "example_subject": "", "example_body": ""}) for s in range(1, TEMPLATE_SLOTS + 1)]
+                        "example_subject": "", "example_body": ""}) for s in range(1, slot_count(cid) + 1)]
     for t in out:
         try:
             t["profile"] = json.loads(t["profile_json"]) if t.get("profile_json") else {}
@@ -230,7 +258,9 @@ def get_templates(cid) -> list[dict]:
     return out
 
 
-def save_template(cid: int, slot: int, name: str, role_category: str, example_subject: str, example_body: str):
+def save_template(cid: int, slot: int, name: str, role_category: str, example_subject: str, example_body: str,
+                  followup_body: str | None = None, sector_mapping: str | None = None):
+    """followup_body: the one reminder sent for this template (company mode); None keeps the saved one."""
     if not 1 <= int(slot) <= TEMPLATE_SLOTS:
         raise ValueError("Template slot must be 1-5")
     conn = get_db()
@@ -240,12 +270,19 @@ def save_template(cid: int, slot: int, name: str, role_category: str, example_su
                     role_category=excluded.role_category, example_subject=excluded.example_subject,
                     example_body=excluded.example_body, updated_at=excluded.updated_at""",
                  (cid, slot, name.strip(), role_category.strip(), example_subject.strip(), example_body.strip(), _now()))
+    if followup_body is not None:
+        conn.execute("UPDATE templates SET followup_body=? WHERE candidate_id=? AND slot=?",
+                     (followup_body.strip(), cid, slot))
+    if sector_mapping is not None:
+        conn.execute("UPDATE templates SET sector_mapping=? WHERE candidate_id=? AND slot=?",
+                     (sector_mapping.strip(), cid, slot))
     conn.commit()
     conn.close()
 
 
-def store_template_resume(cid: int, slot: int, source_path: str) -> dict:
-    """Attach a resume to one template slot (its job category) and analyse it.  Returns the profile."""
+def store_template_resume(cid: int, slot: int, source_path: str, analyze: bool = True) -> dict:
+    """Attach a resume to one template slot (its job category) and analyse it.  Returns the profile.
+    analyze=False: a company's per-sector proposal — stored and attached as-is."""
     from resume_parser import analyze_resume_file
     if not 1 <= int(slot) <= TEMPLATE_SLOTS:
         raise ValueError("Template slot must be 1-5")
@@ -262,7 +299,7 @@ def store_template_resume(cid: int, slot: int, source_path: str) -> dict:
             except OSError:
                 pass
         shutil.copy2(source_path, dest)
-    profile, text = analyze_resume_file(dest)
+    profile, text = analyze_resume_file(dest) if analyze else ({}, "")
     conn = get_db()
     conn.execute("INSERT OR IGNORE INTO templates (candidate_id, slot, name, role_category, example_subject, "
                  "example_body, updated_at) VALUES (?, ?, '', '', '', '', ?)", (cid, slot, _now()))
@@ -315,6 +352,8 @@ def readiness(c: dict | None) -> dict:
     if not c:
         return {"ready": False, "items": [("Candidate selected", False, "Create a candidate in Candidate Setup")],
                 "missing": ["No candidate selected"], "gmail_connected": False, "templates_configured": 0}
+    if is_company(c):
+        return company_readiness(c)
     profile = c.get("profile") or {}
     templates = get_templates(c["id"])
     n_templates = sum(template_configured(t) for t in templates)
@@ -343,6 +382,26 @@ def readiness(c: dict | None) -> dict:
         (f"{TEMPLATE_SLOTS} templates configured ({n_templates}/{TEMPLATE_SLOTS})", n_templates == TEMPLATE_SLOTS,
          f"Fill name, subject and Gmail draft for all {TEMPLATE_SLOTS} templates "
          f"(missing: {', '.join(str(t['slot']) for t in templates if not template_configured(t)) or '—'})"),
+    ]
+    missing = [hint for _label, ok, hint in items if not ok]
+    return {"ready": not missing, "items": items, "missing": missing, "gmail_connected": gmail_ok,
+            "templates_configured": n_templates}
+
+
+def company_readiness(c: dict) -> dict:
+    """Checklist for a company sender: name, brochure, Gmail and at least one sector template."""
+    n_templates = sum(template_configured(t) for t in get_templates(c["id"]))
+    gmail_ok = gmail_connected(c)
+    items = [
+        ("Company name", bool((c.get("name") or "").strip() and c.get("name") != "New Company"),
+         "Enter your company name"),
+        ("Brochure uploaded", bool(c.get("resume_path")) and os.path.exists(c.get("resume_path") or ""),
+         "Upload the proposal brochure"),
+        ("App Password configured (16 characters)", secret_store.is_valid_app_password(get_app_password(c["id"])),
+         "Enter the 16-character Google App Password"),
+        ("Gmail connected", gmail_ok, "Click “Connect & Test Gmail”"),
+        (f"Sector templates configured ({n_templates}/{COMPANY_TEMPLATE_SLOTS})", n_templates >= 1,
+         "Fill name, subject and email body for at least one sector template"),
     ]
     missing = [hint for _label, ok, hint in items if not ok]
     return {"ready": not missing, "items": items, "missing": missing, "gmail_connected": gmail_ok,

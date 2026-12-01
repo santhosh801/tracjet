@@ -20,6 +20,10 @@ DEFAULT_SETTINGS = {
     # True; hard issues such as a missing recruiter email still block sending.
     "auto_approve_soft_review": False,
     "active_candidate_id": None,
+    # Company follow-ups: "ask" = a due reminder waits for approval; "auto" = sent at Day 3
+    "reminder_mode": "ask",
+    "followup_wait_minutes": 4320,  # 3 days; set e.g. 3 for a quick end-to-end test
+    "leads_first_email_only": True,  # company lead lists: one email per company
     "send_filters": {"cities": [], "exp_mode": "All Experience", "exp_min": None, "exp_max": None},
 }
 

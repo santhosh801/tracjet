@@ -42,7 +42,9 @@ SECTION_HEADINGS = {
                        "courses", "trainings", "training & certifications", "certifications & training"],
     "achievements": ["achievements", "key achievements", "accomplishments", "awards", "awards & achievements",
                      "achievements & awards", "honors", "honours", "recognition", "awards and recognition"],
-    "projects": ["projects", "key projects", "academic projects", "personal projects"],
+    "projects": ["projects", "key projects", "academic projects", "personal projects", "project experience",
+                 "project details", "major projects", "mini projects", "academic project", "project work",
+                 "projects undertaken", "final year project", "technical projects"],
     "languages": ["languages", "languages known", "language proficiency"],
     "personal": ["personal details", "personal information", "declaration", "hobbies", "interests", "references",
                  "personal profile", "contact", "contact details"],
@@ -272,9 +274,10 @@ def analyze_resume(text: str, today: date | None = None) -> dict:
 
     # Experience entries (only the experience section, so education dates are ignored)
     exp_lines = [l for l in sections.get("experience", [])]
-    if not exp_lines:  # some resumes have no headings — fall back to lines outside education
-        edu = set(sections.get("education", []))
-        exp_lines = [l for l in text.splitlines() if l not in edu]
+    if not exp_lines:  # no experience heading — use lines outside education / projects / certifications…
+        skip = {"education", "projects", "certifications", "achievements", "skills", "languages", "personal"}
+        exp_lines = [l for sec, lines in sections.items() if sec not in skip for l in lines
+                     if not kb.DEGREE_PATTERN.search(l)]  # "B.E. CSE 2022 – 2026" is study, not work
     entries, current, pending_header = [], None, []
     for raw in exp_lines:
         line = _clean(raw)
@@ -345,6 +348,13 @@ def analyze_resume(text: str, today: date | None = None) -> dict:
             yrs = round(months / 12.0, 1)
             profile["total_experience_years"] = yrs
             profile["total_experience"] = f"{yrs:g}+ years" if yrs >= 1 else f"{months} months"
+
+    # Fresher: no work history found, and the resume says so or the degree is recent / still running
+    recent_degree = any(int(y) >= today.year - 1 for l in sections.get("education", []) + all_lines
+                        if kb.DEGREE_PATTERN.search(l) for y in re.findall(r"\b(20\d\d)\b", l))
+    profile["is_fresher"] = not profile["total_experience"] and (
+        recent_degree or bool(re.search(r"\b(fresher|fresh graduate|recent graduate|final[- ]year|pursuing)\b",
+                                        text, re.I)))
 
     # Achievements — dedicated section + quantified lines anywhere
     ach = [_strip_bullet(l) for l in sections.get("achievements", []) if _clean(l)]
@@ -455,7 +465,6 @@ def format_profile(profile: dict) -> str:
         f"Candidate: {profile.get('name') or '—'}\n",
         f"Email: {profile.get('email') or '—'}   Phone: {profile.get('phone') or '—'}   "
         f"Location: {profile.get('location') or '—'}\n\n",
-        f"Experience: {profile.get('total_experience') or '—'}\n",
         f"Current/Recent Role: {profile.get('current_role') or '—'}\n\n",
     ]
     if profile.get("summary"):

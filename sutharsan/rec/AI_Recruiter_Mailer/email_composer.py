@@ -43,7 +43,9 @@ PLACEHOLDER_TOKENS = {
     "mobile": "phone", "availability": "availability", "notice period": "availability",
     "location": "location", "city": "location",
 }
-PLACEHOLDER_RE = re.compile(r"[\[{<]\s*([A-Za-z _]{2,25})\s*[\]}>]")
+# [Company], {Company}, <Company> and {{Company}} — group 1 is set only for the {{double-brace}} form
+PLACEHOLDER_RE = re.compile(r"\{\{\s*([A-Za-z _]{2,25})\s*\}\}|[\[{<]\s*([A-Za-z _]{2,25})\s*[\]}>]")
+DOUBLE_BRACE_TOKENS = {"name": "recruiter"}  # {{Name}} is the person written to; [Name] is the sender
 
 
 # ── Candidate settings → fixed lines ─────────────────────────────────────
@@ -290,81 +292,32 @@ def _format_bullet(h: dict, style: dict, i: int) -> str:
 # ── Subject adaptation ───────────────────────────────────────────────────
 def _fill_placeholders(text: str, values: dict) -> str:
     def rep(m):
-        key = PLACEHOLDER_TOKENS.get(m.group(1).strip().lower())
+        token = (m.group(1) or m.group(2)).strip().lower()
+        key = (m.group(1) and DOUBLE_BRACE_TOKENS.get(token)) or PLACEHOLDER_TOKENS.get(token)
         return values.get(key, "") if key else m.group(0)
     return PLACEHOLDER_RE.sub(rep, text or "")
 
 
 def adapt_subject(example_subject: str, jd: dict, profile: dict, candidate: dict, template: dict) -> str:
+    """The subject is the Template Library subject exactly as written — only explicit
+    placeholders ([Job Title], [Company], ...) are filled. Nothing else is rewritten."""
     title = jd.get("job_title") or ""
-    # never put the template's role in the subject as if it were the advertised job
     role = title or "the Advertised Opportunity"
-    exp = profile.get("total_experience") or ""
     availability = (candidate.get("availability") or "").strip() or DEFAULT_AVAILABILITY
-    company = jd.get("company") or ""
-    values = {"title": role, "company": company, "candidate": candidate.get("name", ""), "experience": exp,
-              "availability": availability, "phone": candidate.get("phone", ""), "recruiter": jd.get("recruiter_name", ""),
-              "location": ", ".join(jd.get("cities") or [])}
     subject = (example_subject or "").strip()
     if not subject:
-        parts = [f"Application for {role}" if role else "Application", f"{exp} Experience" if exp else "", availability]
-        return " | ".join(p for p in parts if p)
-    if PLACEHOLDER_RE.search(subject):
-        filled = _fill_placeholders(subject, values)
-        filled = re.sub(r"\s*([|–-])\s*(?=[|–-]|$)", "", filled)
-        return re.sub(r"\s{2,}", " ", filled).strip(" |–-")
-
-    allowed = {w.lower() for w in (candidate.get("name", "") + " " + company + " " + role).split()}
-    pieces = re.split(r"(\s*\|\s*|\s+[–—-]\s+|:\s+)", subject)
-    out, role_done = [], False
-    for piece in pieces:
-        if re.fullmatch(r"\s*\|\s*|\s+[–—-]\s+|:\s+", piece or ""):
-            out.append(piece)
-            continue
-        seg = piece.strip()
-        low = seg.lower()
-        if not seg:
-            continue
-        if re.search(r"\d+(?:\.\d+)?\s*\+?\s*(?:years?|yrs?)", low):
-            if exp:
-                unit = "Yrs" if re.search(r"yrs", low) else ("Years" if re.search(r"Years", seg) else "years")
-                num = re.match(r"[\d.]+\+?", exp)
-                out.append(re.sub(r"\d+(?:\.\d+)?\s*\+?\s*(?:years?|yrs?)", (num.group(0) if num else exp) + " " + unit,
-                                  seg, count=1, flags=re.I))
-            continue
-        if re.search(r"immediate|joiner|notice|available|availability", low):
-            out.append(availability)
-            continue
-        tmpl_words = kb.tokens(template.get("name", "") + " " + template.get("role_category", ""))
-        if not role_done and (kb.is_role_like(seg) or (tmpl_words and len(set(kb.tokens(seg)) & set(tmpl_words)) >= 1)):
-            prefix = re.match(r"(?i)^((?:application|applying|interest(?:ed)?|candidature|re)"
-                              r"(?:\s+(?:for|in|to))?\s*:?\s*(?:the\s+)?)", seg)
-            new = (prefix.group(1) if prefix else "") + role
-            if re.search(r"(?i)\s(?:at|@)\s", seg) and company:
-                new += f" at {company}"
-            elif re.search(r"(?i)\brole\b", seg) and not re.search(r"(?i)\brole\b", new):
-                new += " Role"
-            out.append(new)
-            role_done = True
-            continue
-        # any other segment is kept only if it carries no facts (numbers, names, unsupported skills)
-        if re.search(r"\d|%", seg):
-            continue
-        caps = [w for w in seg.split()[1:] if w[:1].isupper() and w.lower() not in allowed]
-        vocab = [k for k in kb.all_skill_vocab() if kb.skill_supported(k, seg)]
-        allowed_facts = profile_fact_text(profile)
-        jd_skill_set = set((jd.get("required_skills") or []) + (jd.get("preferred_skills") or []))
-        if any(not kb.skill_supported(k, allowed_facts) or k not in jd_skill_set for k in vocab):
-            continue
-        if caps and not vocab:
-            continue
-        out.append(seg)
-    subject = "".join(out)
-    subject = re.sub(r"^(\s*\|\s*|\s+[–—-]\s+|:\s+)+|(\s*\|\s*|\s+[–—-]\s+|:\s+)+$", "", subject)
-    subject = re.sub(r"(\s*\|\s*|\s+[–—-]\s+)(?=(\s*\|\s*|\s+[–—-]\s+))", "", subject).strip()
-    if role and role.lower() not in subject.lower():
-        subject = f"{role} | {subject}" if subject else f"Application for {role}"
-    return subject
+        return f"Application for {role} | {availability}"
+    if not PLACEHOLDER_RE.search(subject):
+        return subject
+    company_sender = candidate.get("kind") == "company"
+    values = {"title": role, "company": jd.get("company") or ("your business" if company_sender else ""),
+              "candidate": candidate.get("name", ""), "availability": availability,
+              "phone": candidate.get("phone", ""),
+              "recruiter": jd.get("recruiter_name", "") or ("Sir/Madam" if company_sender else ""),
+              "location": ", ".join(jd.get("cities") or [])}
+    filled = _fill_placeholders(subject, values)
+    filled = re.sub(r"\s*([|–-])\s*(?=[|–-]|$)", "", filled)
+    return re.sub(r"\s{2,}", " ", filled).strip(" |–-")
 
 
 # ── Body composition ─────────────────────────────────────────────────────
@@ -411,7 +364,6 @@ def compose_local(candidate: dict, profile: dict, jd: dict, template: dict, high
 
     # introduction — only facts from the profile
     cur_role = (profile.get("current_role") or "").strip()
-    exp = (profile.get("total_experience") or "").strip()
     jd_skills = (jd.get("required_skills") or []) + (jd.get("preferred_skills") or [])
     supported = [s for s in jd_skills if kb.skill_supported(s, allowed)]
     # business/technical skills read better in the intro than tool names
@@ -421,11 +373,13 @@ def compose_local(candidate: dict, profile: dict, jd: dict, template: dict, high
         if not any(s.lower() in f.lower() or f.lower() in s.lower() for f in focus):
             focus.append(s)
     focus = focus[:3]
-    intro = "I am " + (f"{_a_an(cur_role)} {cur_role}" if cur_role else "a professional")
-    if exp:
-        intro += f" with {exp} of experience"
-    if focus:
-        intro += (" in " if exp else " experienced in ") + _join([_skill_phrase(s) for s in focus])
+    if profile.get("is_fresher"):  # never claim work experience a fresher does not have
+        intro = "I am a fresher" + (f" with hands-on project experience in {_join([_skill_phrase(s) for s in focus])}"
+                                    if focus else " eager to start my career")
+    else:
+        intro = "I am " + (f"{_a_an(cur_role)} {cur_role}" if cur_role else "a professional")
+        if focus:
+            intro += " experienced in " + _join([_skill_phrase(s) for s in focus])
     intro += "."
 
     parts = [greeting, "", opening, "", intro]
@@ -473,7 +427,7 @@ def compose_with_openai(api_key: str, candidate: dict, profile: dict, jd: dict, 
                         highlights: list[dict], local_subject: str) -> tuple[str, str]:
     from openai import OpenAI
     client = OpenAI(api_key=api_key, timeout=25.0)
-    facts = {k: profile.get(k) for k in ("name", "current_role", "total_experience", "skills", "achievements",
+    facts = {k: profile.get(k) for k in ("name", "current_role", "skills", "achievements",
                                           "industries", "experience_entries", "education", "certifications")}
     prompt = f"""You write a recruiter email for a job applicant.
 
@@ -511,8 +465,39 @@ Return JSON: {{"subject": "...", "body": "..."}}. Suggested subject: {local_subj
     return subject, body
 
 
+def fill_template_body(example_body: str, jd: dict, candidate: dict) -> str:
+    """The Template Library body exactly as written — only [Recruiter Name], [Job Title], [Company], ... are filled.
+    A missing company/title is never guessed: the sentence is reworded around it instead."""
+    body = (example_body or "").replace("\r\n", "\n").strip()
+    title = jd.get("job_title") or ""
+    company = "" if jd.get("company_source") == "email_domain" else (jd.get("company") or "")
+    recruiter = jd.get("recruiter_name") or ""
+    if recruiter.isupper():
+        recruiter = recruiter.title()
+    comp = r"(?:\{\{\s*|[\[{<]\s*)(?:company(?: name)?|organi[sz]ation)\s*(?:\}\}|[\]}>])"
+    if not company:
+        body = re.sub(r"(?i)\s+(?:at|with|in|to join)\s+" + comp, "", body)
+        body = re.sub(r"(?i)" + comp + r"['’]s", "your", body)
+        body = re.sub(r"(?i)" + comp, "your organisation", body)
+    if not title:
+        body = re.sub(r"(?i)(?:\{\{\s*|[\[{<]\s*)(?:job title|job role|role|position)\s*(?:\}\}|[\]}>])",
+                      "advertised", body)
+    # a business proposal greets "Dear Sir/Madam"; a job application "Dear Hiring Team"
+    fallback = "Sir/Madam" if candidate.get("kind") == "company" else "Hiring Team"
+    values = {"title": title, "company": company, "recruiter": recruiter or fallback,
+              "candidate": candidate.get("name", ""), "phone": candidate.get("phone", ""),
+              "availability": (candidate.get("availability") or "").strip() or DEFAULT_AVAILABILITY,
+              "location": ", ".join(jd.get("cities") or [])}
+    return _fill_placeholders(body, values).rstrip()
+
+
 def compose_email(candidate: dict, profile: dict, jd: dict, template: dict, resume_text: str = "",
                   api_key: str = "", use_openai: bool = False) -> dict:
+    if (template.get("example_body") or "").strip():  # the template is the email — no resume/profile content
+        body = fill_template_body(template["example_body"], jd, candidate)
+        subject = adapt_subject(template.get("example_subject", ""), jd, profile, candidate, template)
+        return {"subject": subject, "body": body, "highlights": [], "mode": "template",
+                "uses_bullets": any(BULLET_RE.match(l) for l in body.split("\n"))}
     highlights = select_highlights(profile, jd)
     subject, body, style = compose_local(candidate, profile, jd, template, highlights, resume_text)
     result = {"subject": subject, "body": body, "highlights": highlights, "uses_bullets": style["uses_bullets"],
@@ -527,7 +512,7 @@ def compose_email(candidate: dict, profile: dict, jd: dict, template: dict, resu
                 candidate, profile, resume_text, template, highlights, style["uses_bullets"])
             if not any(i["code"] in ("invented_skill", "invented_number", "experience_claim", "placeholder",
                                      "example_leak", "highlights_count") for i in issues):
-                result.update(subject=ai_subject, body=ai_body, mode="openai")
+                result.update(body=ai_body, mode="openai")  # subject always stays the template's
         except Exception as e:  # fall back to the local draft
             result["openai_error"] = str(e)[:200]
     return result
